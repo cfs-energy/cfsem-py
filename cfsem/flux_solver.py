@@ -4,37 +4,26 @@ from collections.abc import Callable
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.constants import mu_0
-from scipy.sparse import csc_matrix
-from scipy.sparse.linalg import factorized
+from .cfsem import FluxSolver as _FluxSolver
+from .cfsem import calc_flux_density_from_flux as _calc_flux_density_from_flux
+from .cfsem import flux_rhs as _flux_rhs
+from .cfsem import gradient_order4 as _gradient_order4
+from .cfsem import sum_flux_tables as _sum_flux_tables
 
-from .bindings import flux_circular_filament, gs_operator_order4
 
-# Finite-difference coeffs
-# https://en.wikipedia.org/wiki/Finite_difference_coefficient
-_DDX_CENTRAL_ORDER4 = np.array(
-    [
-        # 4th-order central difference for first derivative
-        (-2, 1 / 12),
-        (-1, -2 / 3),
-        # (0, 0.0),
-        (1, 2 / 3),
-        (2, -1 / 12),
-    ]
-)
-
-_DDX_FWD_ORDER4 = np.array(
-    [
-        # 4th-order forward difference for first derivative
-        (0, -25 / 12),
-        (1, 4),
-        (2, -3),
-        (3, 4 / 3),
-        (4, -1 / 4),
-    ]
-)
-
-_DDX_BWD_ORDER4 = -_DDX_FWD_ORDER4  # Reverse & flip signs
+def _apply_mesh_operator(
+    operator: Callable, values: NDArray, xmesh: NDArray, ymesh: NDArray
+) -> tuple[NDArray, NDArray]:
+    """Normalize mesh storage and preserve complex values through real Rust kernels."""
+    if values.ndim != 2 or xmesh.shape != values.shape or ymesh.shape != values.shape:
+        raise ValueError("values and coordinate meshes must have the same 2D shape")
+    xs = np.ascontiguousarray(xmesh[:, :1], dtype=np.float64).ravel()
+    ys = np.ascontiguousarray(ymesh[:1, :], dtype=np.float64).ravel()
+    real = operator(np.ascontiguousarray(values.real, dtype=np.float64).ravel(), xs, ys)
+    if np.iscomplexobj(values):
+        imag = operator(np.ascontiguousarray(values.imag, dtype=np.float64).ravel(), xs, ys)
+        real = (real[0] + 1j * imag[0], real[1] + 1j * imag[1])
+    return real[0].reshape(values.shape), real[1].reshape(values.shape)
 
 
 def gradient_order4(z: NDArray, xmesh: NDArray, ymesh: NDArray) -> tuple[NDArray, NDArray]:
@@ -63,45 +52,7 @@ def gradient_order4(z: NDArray, xmesh: NDArray, ymesh: NDArray) -> tuple[NDArray
     Returns:
         (dzdx, dzdy) [<xunits>/m] 2D arrays of gradient components
     """
-    nx, ny = z.shape
-    assert nx >= 6 and ny >= 6, "gradient_order4 requires each grid dimension to have at least 6 points"
-    dx = xmesh[1][0] - xmesh[0][0]
-    dy = ymesh[0][1] - ymesh[0][0]
-
-    # Check regular grid assumption
-    assert np.all(
-        np.abs(np.diff(xmesh[:, 0]) - dx) / dx < 1e-6
-    ), "This method is only implemented for a regular grid"
-    assert np.all(
-        np.abs(np.diff(ymesh[0, :]) - dy) / dy < 1e-6
-    ), "This method is only implemented for a regular grid"
-
-    accumulator_dtype = np.result_type(z, np.float64)
-    dzdx = np.zeros(z.shape, dtype=accumulator_dtype)
-    for offs, w in _DDX_CENTRAL_ORDER4:
-        start = int(2 + offs)
-        end = int(nx - 2 + offs)
-        dzdx[2:-2, :] += w * z[start:end, :] / dx  # Central difference on interior points
-    left_rows = np.arange(2)
-    for offs, w in _DDX_FWD_ORDER4:
-        dzdx[0:2, :] += w * z[left_rows + int(offs), :] / dx  # One-sided difference on left side
-    right_rows = np.arange(nx - 2, nx)
-    for offs, w in _DDX_BWD_ORDER4:
-        dzdx[-2:, :] += w * z[right_rows + int(offs), :] / dx  # One-sided difference on right side
-
-    dzdy = np.zeros(z.shape, dtype=accumulator_dtype)
-    for offs, w in _DDX_CENTRAL_ORDER4:
-        start = int(2 + offs)
-        end = int(ny - 2 + offs)
-        dzdy[:, 2:-2] += w * z[:, start:end] / dy  # Interior points
-    bottom_cols = np.arange(2)
-    for offs, w in _DDX_FWD_ORDER4:
-        dzdy[:, 0:2] += w * z[:, bottom_cols + int(offs)] / dy  # One-sided difference on bottom
-    top_cols = np.arange(ny - 2, ny)
-    for offs, w in _DDX_BWD_ORDER4:
-        dzdy[:, -2:] += w * z[:, top_cols + int(offs)] / dy  # One-sided difference on top
-
-    return dzdx, dzdy
+    return _apply_mesh_operator(_gradient_order4, z, xmesh, ymesh)
 
 
 def calc_flux_density_from_flux(psi: NDArray, rmesh: NDArray, zmesh: NDArray) -> tuple[NDArray, NDArray]:
@@ -130,15 +81,7 @@ def calc_flux_density_from_flux(psi: NDArray, rmesh: NDArray, zmesh: NDArray) ->
         (br, bz) [T] 2D arrays of poloidal flux density
     """
     assert not np.any(rmesh <= 0.0), "rmesh must be strictly positive"
-
-    dpsidr, dpsidz = gradient_order4(psi, rmesh, zmesh)
-
-    r_inv = rmesh**-1
-
-    br = -r_inv * dpsidz / (2.0 * np.pi)  # [T]
-    bz = r_inv * dpsidr / (2.0 * np.pi)  # [T]
-
-    return (br, bz)
+    return _apply_mesh_operator(_calc_flux_density_from_flux, psi, rmesh, zmesh)
 
 
 def flux_solver(grids: tuple[NDArray, NDArray]) -> Callable[[NDArray], NDArray]:
@@ -157,17 +100,23 @@ def flux_solver(grids: tuple[NDArray, NDArray]) -> Callable[[NDArray], NDArray]:
     Returns:
         solver: factorized solver for Grad-Shafranov differential operator
     """
-    # Build Grad-Shafranov Delta* linear operator for finite difference
-    # as a sparse matrix
-    _ = _check_regular(grids, min_points=7)
     rgrid, zgrid = grids
-    nr = rgrid.size
-    nz = zgrid.size
-    vals, rows, cols = gs_operator_order4(*grids)
-    operator = csc_matrix((vals, (rows, cols)), shape=(nr * nz, nr * nz))
-    # Store LU factorization of operator matrix to allow fast, reusable
-    # solves using different right-hand-side (different current density)
-    return factorized(operator)
+    factorization = _FluxSolver(
+        np.ascontiguousarray(rgrid, dtype=np.float64), np.ascontiguousarray(zgrid, dtype=np.float64)
+    )
+    size = rgrid.size * zgrid.size
+
+    def solve(rhs: NDArray) -> NDArray:
+        rhs = np.asarray(rhs)
+        if rhs.ndim not in (1, 2) or rhs.shape[0] != size:
+            raise ValueError("RHS shape must match the flux operator")
+        if not np.can_cast(rhs.dtype, np.float64):
+            raise TypeError("RHS values must be safely convertible to float64")
+        nrhs = rhs.shape[1] if rhs.ndim == 2 else 1
+        result = factorization.solve(np.ascontiguousarray(rhs.T, dtype=np.float64).ravel(), nrhs)
+        return result.reshape(rhs.T.shape).T
+
+    return solve
 
 
 def _validate_flux_mesh_inputs(
@@ -227,62 +176,40 @@ def solve_flux_axisymmetric(
     Returns:
         poloidal flux field, [Wb] with shape (nr, nz)
     """
-    _ = _check_regular(grids, min_points=7)
     _validate_flux_mesh_inputs(grids, meshes, current_density)
-
-    # Build the differential operator, if needed
     solver = solver or flux_solver(grids)
-
-    # Unpack and filter down to just useful inputs
-    dr, dz = _check_regular(grids, min_points=7)  # [m] grid spacing
-    area = dr * dz  # [m^2]
-    rmesh, zmesh = meshes  # [m]
-    assert not (
-        np.any(current_density[0, :] != 0.0)
-        or np.any(current_density[-1, :] != 0.0)
-        or np.any(current_density[:, 0] != 0.0)
-        or np.any(current_density[:, -1] != 0.0)
-    ), "current_density must be zero on the finite-difference boundary"
-    nonzero_inds = np.where(current_density != 0.0)
-    current_density_nonzero = np.ascontiguousarray(current_density[nonzero_inds])  # [A/m^2]
-    rmesh_nonzero = np.ascontiguousarray(rmesh[nonzero_inds])  # [m]
-    zmesh_nonzero = np.ascontiguousarray(zmesh[nonzero_inds])  # [m]
-    # Solve `Delta* @ psi = -mu_0 * 2pi * rmesh * jtor`
-    #   Set up right-hand-side of Grad-Shafranov
-    rhs = -(2.0 * np.pi * mu_0) * rmesh * current_density  # [Wb/m^2]
-    #   Set flux boundary condition
-    #   For most relevant grid sizes (up to 500 X 500), doing the O(N^3)
-    #   circular-filament flux calc is faster than the linear solve
-    #   and therefore faster than doing an extra fixed-boundary linear solve
-    #   in order to use Von Hagenow's asymptotically-O(N^2logN) method.
-    ifil = (area * current_density_nonzero).flatten()  # [A] plasma filament current
-    rfil = rmesh_nonzero.flatten()
-    zfil = zmesh_nonzero.flatten()
-    for s in [[0, ...], [-1, ...], [..., 0], [..., -1]]:  # All boundary slices
-        rhs[s[0], s[1]] = flux_circular_filament(ifil, rfil, zfil, rmesh[s[0], s[1]], zmesh[s[0], s[1]])
-    #   Do the actual linear solve
-    psi = solver(rhs.flatten()).reshape(rmesh.shape)  # [Wb]
-
-    return psi
+    rhs = _flux_rhs(
+        np.ascontiguousarray(grids[0], dtype=np.float64),
+        np.ascontiguousarray(grids[1], dtype=np.float64),
+        np.ascontiguousarray(current_density, dtype=np.float64).ravel(),
+    )
+    return solver(rhs).reshape(meshes[0].shape)
 
 
-def _check_regular(grids: tuple[NDArray, NDArray], tol=1e-6, min_points: int = 2) -> tuple[float, float]:
-    """Check that grids are regular, strictly increasing, and at positive radius."""
-    rgrid, zgrid = grids
-    assert (
-        rgrid.size >= min_points and zgrid.size >= min_points
-    ), f"rgrid and zgrid must each have at least {min_points} points"
-    assert not np.any(rgrid <= 0.0), "rgrid must be strictly positive"
-    drs = np.diff(rgrid)
-    dzs = np.diff(zgrid)
-    assert not np.any(drs <= 0.0), "rgrid must be strictly increasing"
-    assert not np.any(dzs <= 0.0), "zgrid must be strictly increasing"
-    drmean = float(np.mean(drs))
-    dzmean = float(np.mean(dzs))
-    assert np.all(np.abs(drs - drmean) / drmean < tol), "rgrid must be regular"
-    assert np.all(np.abs(dzs - dzmean) / dzmean < tol), "zgrid must be regular"
+def sum_flux_tables(current_density: NDArray, cell_area: float, tables: NDArray) -> NDArray:
+    """Calculate flux by summing precomputed source-cell responses.
 
-    return drmean, dzmean  # [m]
+    Args:
+        current_density: (A/m²), shape (nr, nz), signed toroidal current density.
+        cell_area: (m²), area of each source cell.
+        tables: (Wb/A), shape (nr, nz, nr, nz) or (nr*nz, nr, nz), source axes first.
+
+    Returns:
+        Poloidal flux (Wb), shape (nr, nz).
+
+    Raises:
+        ValueError: If the density or table shapes do not match.
+    """
+    if current_density.ndim != 2 or tables.shape not in (
+        (*current_density.shape, *current_density.shape),
+        (current_density.size, *current_density.shape),
+    ):
+        raise ValueError("tables must have shape (nr, nz, nr, nz) or (nr*nz, nr, nz)")
+    return _sum_flux_tables(
+        np.ascontiguousarray(current_density, dtype=np.float64).ravel(),
+        cell_area,
+        np.ascontiguousarray(tables, dtype=np.float64).ravel(),
+    ).reshape(current_density.shape)
 
 
 __all__ = [
@@ -290,4 +217,5 @@ __all__ = [
     "calc_flux_density_from_flux",
     "flux_solver",
     "solve_flux_axisymmetric",
+    "sum_flux_tables",
 ]

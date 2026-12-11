@@ -23,3 +23,5 @@ Key preconditions:
 ::: cfsem.flux_solver
 
 ::: cfsem.solve_flux_axisymmetric
+
+::: cfsem.sum_flux_tables

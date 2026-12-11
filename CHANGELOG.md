@@ -4,6 +4,15 @@
 
 * Rust
     * Clean up and simplify pyo3 bindings
+    * Add a reusable faer sparse LU flux solver, flux-table summation, fourth-order field recovery, and distributed-conductor inductance with interpn interpolation.
+    * Accept contiguous slices and caller-provided output buffers and solve workspace.
+* Python
+    * Use the Rust calculations through the existing flux, field-recovery, and distributed-conductor inductance APIs.
+    * Add `sum_flux_tables` for precomputed source-cell flux responses.
+    * Keep Python `interpn` as a test dependency; interpolation at runtime uses Rust.
+    * Rust validation now raises `ValueError` for invalid grids in `flux_solver` and `solve_flux_axisymmetric`.
+      Grid size and spacing errors in `gradient_order4` and `calc_flux_density_from_flux` use the same exception.
+      Nonzero boundary current in `solve_flux_axisymmetric` also raises `ValueError`.
 
 ## 14.1.0 2026-11-19
 

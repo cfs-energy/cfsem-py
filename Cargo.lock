@@ -133,6 +133,7 @@ dependencies = [
  "criterion",
  "faer",
  "faer-traits",
+ "interpn",
  "itertools 0.15.0",
  "libm",
  "nalgebra",
@@ -785,6 +786,16 @@ name = "hermit-abi"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
+
+[[package]]
+name = "interpn"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d60925bf41800f260ffb3102c04b95bea6ade1f5e0686d0d4d0ce2a5f8b87778"
+dependencies = [
+ "crunchy",
+ "num-traits",
+]
 
 [[package]]
 name = "interpol"

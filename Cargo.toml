@@ -32,6 +32,7 @@ num-traits = { version = "0.2.19", features = ["libm"] }
 num-complex = "0.4.6"
 faer = "0.24.4"
 faer-traits = "0.24.0"
+interpn = { version = "0.11.2", default-features = false }
 
 [dev-dependencies]
 criterion = "0.8.2"

@@ -217,3 +217,107 @@ def test_flux_solver_rejects_mesh_shape_and_axis_content_mismatches():
     bad_rmesh[:, 0] += 0.1
     with raises(ValidationError, match="consistent with grids"):
         cfsem.solve_flux_axisymmetric((rgrid, zgrid), (bad_rmesh, zmesh), current_density)
+
+
+def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from scipy.sparse import csc_matrix
+    from scipy.sparse.linalg import factorized
+
+    rgrid, zgrid = np.linspace(0.6, 1.4, 9), np.linspace(-0.4, 0.4, 11)
+    meshes = np.meshgrid(rgrid, zgrid, indexing="ij")
+    size = meshes[0].size
+    vals, rows, cols = cfsem.gs_operator_order4(rgrid, zgrid)
+    reference = factorized(csc_matrix((vals, (rows, cols)), shape=(size, size)))
+    solve = cfsem.flux_solver((rgrid, zgrid))
+
+    # Reuse one factorization for vectors and strided matrices, without modifying the RHS.
+    rhs = np.sin(np.arange(size * 6).reshape(size, 6))[:, ::2]
+    before = rhs.copy()
+    for values in (rhs, rhs[:, 0], -2.0 * rhs):
+        np.testing.assert_allclose(solve(values), reference(values), rtol=1e-10, atol=1e-11)
+    np.testing.assert_array_equal(rhs, before)
+    with raises(ValueError, match="RHS shape"):
+        solve(rhs[:-1])
+    with raises(TypeError):
+        solve(rhs.astype(complex))
+
+    # Concurrent callers can share the factorization and its cached workspace.
+    concurrent_rhs = np.tile(rhs, (1, 20))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for result in pool.map(solve, [concurrent_rhs] * 8):
+            np.testing.assert_allclose(result, reference(concurrent_rhs), rtol=1e-10, atol=1e-11)
+
+    # A supplied Python callback still receives one flattened RHS.
+    received = []
+
+    def custom_solver(values):
+        received.append(values.copy())
+        return reference(values)
+
+    density = np.zeros_like(meshes[0])
+    density[3:6, 4:7] = -2.5e6
+    actual = cfsem.solve_flux_axisymmetric((rgrid, zgrid), meshes, density, custom_solver)
+    expected = cfsem.solve_flux_axisymmetric((rgrid, zgrid), meshes, density, solve)
+    assert len(received) == 1 and received[0].shape == (size,)
+    np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-11)
+
+
+def test_complex_strided_gradient_and_flux_recovery():
+    r, z = np.linspace(0.5, 1.6, 12), np.linspace(-0.4, 0.4, 14)
+    rm, zm = np.meshgrid(r, z, indexing="ij")
+    psi = ((1.0 + 2.0j) * (rm**4 + zm**3))[::2, ::2]
+    rm, zm = rm[::2, ::2], zm[::2, ::2]
+    # A quartic polynomial checks both central and one-sided stencils exactly.
+    dr, dz = cfsem.gradient_order4(psi, rm, zm)
+    np.testing.assert_allclose(dr, (1.0 + 2.0j) * 4.0 * rm**3, atol=1e-11)
+    np.testing.assert_allclose(dz, (1.0 + 2.0j) * 3.0 * zm**2, atol=1e-11)
+    br, bz = cfsem.calc_flux_density_from_flux(psi, rm, zm)
+    np.testing.assert_allclose(br, -dz / (2 * np.pi * rm), atol=1e-11)
+    np.testing.assert_allclose(bz, dr / (2 * np.pi * rm), atol=1e-11)
+    with raises(ValueError, match="same 2D shape"):
+        cfsem.gradient_order4(psi.ravel(), rm, zm)
+
+
+def test_flux_table_sum_accepts_both_layouts_and_signed_currents():
+    density = np.array([[2.0, -1.0], [0.0, 3.0]])
+    tables = np.arange(16.0).reshape(2, 2, 2, 2) + 0.5
+    expected = 0.25 * np.tensordot(density, tables, axes=([0, 1], [0, 1]))
+    # The 3D layout flattens the two source axes. Strided tables need the same ordering.
+    strided = np.repeat(tables, 2, axis=2)[:, :, ::2, :]
+    for values in (tables, tables.reshape(4, 2, 2), strided):
+        np.testing.assert_allclose(cfsem.sum_flux_tables(density, 0.25, values), expected)
+    np.testing.assert_array_equal(cfsem.sum_flux_tables(density * 0.0, 0.25, tables), np.zeros((2, 2)))
+    with raises(ValueError, match="tables must have shape"):
+        cfsem.sum_flux_tables(density, 0.25, tables[..., :1])
+
+
+def test_distributed_inductance_on_nonuniform_mesh():
+    r, z = np.array([0.4, 0.6, 0.9, 1.3, 1.8]), np.array([-1.0, -0.5, -0.1, 0.3, 0.9])
+    rm, zm = np.meshgrid(r, z, indexing="ij")
+    mask = np.zeros_like(rm)
+    mask[1:4, 1:4] = 0.5
+    edge = (np.array([0.3, 1.1, 1.1, 0.3, 0.3]), np.array([-0.3, -0.3, 0.6, 0.6, -0.3]))
+    lengths = np.hypot(np.diff(edge[0]), np.diff(edge[1]))
+    volume = 2 * np.pi * rm * np.r_[np.diff(r), r[-1] - r[-2]][:, None]
+    volume *= np.r_[np.diff(z), z[-1] - z[-2]][None, :]
+    internal = np.sum((rm**2 + zm**2) * volume * mask) / cfsem.MU_0
+    # Continue the boundary tangent outside the r grid; inside, reproduce the quadratic.
+    r_edge = edge[0][:-1]
+    r_bound = np.clip(r_edge, r[0], r[-1])
+    edge_psi = r_bound**2 + 2 * r_bound * (r_edge - r_bound) + 2 * edge[1][:-1]
+    external = np.sum(edge_psi * lengths) / lengths.sum()
+    # Scaling or reversing all current-generated fields preserves inductance.
+    for current in (-2.0, 3.0):
+        actual = cfsem.self_inductance_distributed_axisymmetric_conductor(
+            current,
+            (r, z),
+            (rm, zm),
+            (current * rm, current * zm),
+            np.asfortranarray(current * (rm**2 + 2 * zm)),
+            mask,
+            edge,
+        )
+        # Rust and Python permeability constants differ by less than 1 ppb.
+        np.testing.assert_allclose(actual, (internal + external, internal, external), rtol=1e-8)

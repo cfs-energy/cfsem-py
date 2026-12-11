@@ -3,7 +3,6 @@
 from typing import Literal
 
 import numpy as np
-from interpn import MulticubicRectilinear
 from numpy.typing import NDArray
 
 from cfsem.bindings import (
@@ -57,11 +56,15 @@ from cfsem.flux_solver import (
     flux_solver,
     gradient_order4,
     solve_flux_axisymmetric,
+    sum_flux_tables,
 )
 from cfsem.types import Array3xN
 
 from .cfsem import ellipe, ellipk, hyp2f1
 from .cfsem import DimensionalityError
+from .cfsem import (
+    self_inductance_distributed_axisymmetric_conductor as _self_inductance_distributed_axisymmetric_conductor,
+)
 
 MU_0 = 4.0 * np.pi * 1e-7 * (1.0 + 5.5e-10)
 """
@@ -94,6 +97,7 @@ __all__ = [
     "calc_flux_density_from_flux",
     "flux_solver",
     "solve_flux_axisymmetric",
+    "sum_flux_tables",
     "filament_helix_path",
     "inductance_linear_filaments",
     "inductance_linear_filaments_sparse",
@@ -706,79 +710,18 @@ def self_inductance_distributed_axisymmetric_conductor(
     Returns:
         (Lt, Li, Le) Total, internal, and external self-inductance components
     """
-    # Unpack
-    rgrid, zgrid = grid  # [m]
-    rmesh, zmesh = mesh  # [m]
-    br, bz = b_part  # [T]
 
-    # Set up
-    nr = rgrid.size
-    nz = zgrid.size
-    psi_interpolator = MulticubicRectilinear.new([rgrid, zgrid], psi_part.ravel())
+    def flat(values: NDArray) -> NDArray:
+        return np.ascontiguousarray(values, dtype=np.float64).ravel()
 
-    # Same-length diffs assuming last grid cell is the same size
-    # as the previous one. In general the conductor can't touch the
-    # edge of the computational domain without breaking the solver,
-    # so it's ok to allow some potential error at the last index.
-    drmesh = np.zeros_like(rmesh)  # [m]
-    drmesh[: nr - 1, :] = np.diff(rmesh, axis=0)
-    drmesh[-1, :] = drmesh[-2, :]
-
-    dzmesh = np.zeros_like(zmesh)  # [m]
-    dzmesh[:, : nz - 1] = np.diff(zmesh, axis=1)
-    dzmesh[:, -1] = dzmesh[:, -2]
-
-    # Toroidal volume of each cell in the mesh.
-    #
-    # Ideally we'd use a two-sided difference for
-    # calculating dr and dz in order to properly handle cell volume
-    # for nonuniform grids, but (1) that's a lot of extra array handling
-    # for minimal real benefit and (2) the grid is almost always uniform
-    volmesh = 2.0 * np.pi * rmesh * drmesh * dzmesh  # [m^3]
-
-    # Stored poloidal magnetic energy inside the conductor volume.
-    #
-    # Because E ~ B^2 and B = sqrt(Br^2 + Bz^2 + Btor^2) -> B^2 = Br^2 + Bz^2 + Btor^2,
-    # the components of magnetic energy (and induction) due to a current on different axes
-    # are separable, and we can ignore the toroidal field entirely when treating the
-    # poloidal inductance.
-    #
-    # That doesn't mean there isn't store energy related to the conductor's toroidal field,
-    # only that it can be separated from the poloidal inductance.
-    wmag_pol = (1.0 / (2.0 * MU_0)) * np.sum((br**2 + bz**2) * volmesh * mask)  # [J]
-
-    # Internal inductance.
-    #
-    # Because E = (1/2) * L * I^2, we can superpose multiple inductance terms
-    # for a given current-carrying element, and say E = (1/2) * (Li + Le) * I^2 .
-    #
-    # Now that we have the internal stored magnetic energy, we can calculate
-    # the part of the self-inductance related to that energy directly.
-    internal_inductance = 2.0 * wmag_pol / current**2  # [H]
-
-    # External inductance.
-    #
-    # This is a hack based on Poynting's Theorem relating surface conditions to
-    # magnetic energy.
-    #
-    #   Do weighted average of flux along the edge contour
-    #   to adjust for the length of individual segments
-    edge_dr = np.diff(edge_path[0])  # [m]
-    edge_dz = np.diff(edge_path[1])  # [m]
-    edge_dl = (edge_dr**2 + edge_dz**2) ** 0.5  # [m] length of each segment
-    edge_length = np.sum(edge_dl)  # [m] total length of conductor limit contour
-    edge_psi = psi_interpolator.eval([x[:-1] for x in edge_path])  # [V-s]
-    edge_psi_mean = np.sum(edge_psi * edge_dl) / edge_length  # [V-s]
-    #   Take the inductance
-    external_inductance = edge_psi_mean / current  # [H]
-
-    # Total inductance.
-    total_inductance = internal_inductance + external_inductance  # [H]
-
-    return (
-        float(total_inductance),
-        float(internal_inductance),
-        float(external_inductance),
+    return _self_inductance_distributed_axisymmetric_conductor(
+        current,
+        (flat(grid[0]), flat(grid[1])),
+        (flat(mesh[0]), flat(mesh[1])),
+        (flat(b_part[0]), flat(b_part[1])),
+        flat(psi_part),
+        flat(mask),
+        (flat(edge_path[0]), flat(edge_path[1])),
     )
 
 

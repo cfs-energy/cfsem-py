@@ -14,7 +14,7 @@ const DDX2_CENTRAL: [(isize, f64); 5] = [
 ];
 
 /// 4th-order central difference for first derivative
-const DDX_CENTRAL: [(isize, f64); 4] = [
+pub(crate) const DDX_CENTRAL: [(isize, f64); 4] = [
     (-2_isize, 1f64 / 12f64),
     (-1_isize, -2f64 / 3f64),
     // (0_isize, 0.0f64),
@@ -33,7 +33,7 @@ const DDX2_FWD: [(isize, f64); 6] = [
 ];
 
 /// 4th-order forward difference for first derivative
-const DDX_FWD: [(isize, f64); 5] = [
+pub(crate) const DDX_FWD: [(isize, f64); 5] = [
     (0_isize, -25f64 / 12f64),
     (1_isize, 4f64),
     (2_isize, -3f64),

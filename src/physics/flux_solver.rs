@@ -45,27 +45,20 @@ impl FluxSolver {
         regular_grid(grids)?;
         let n = mesh_len(grids)?;
         let (vals, rows, cols) = gs_operator_order4(grids.0, grids.1);
-        let triplets: Vec<_> = vals
-            .into_iter()
-            .zip(rows)
-            .zip(cols)
-            .map(|((value, row), col)| Triplet::new(row, col, value))
+        let entries = rows.into_iter().zip(cols).zip(vals);
+        let triplets: Vec<_> = entries
+            .map(|((row, col), v)| Triplet::new(row, col, v))
             .collect();
         let matrix = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &triplets)
             .map_err(|err| format!("Failed to assemble flux operator: {err:?}"))?;
         let symbolic = factorize_symbolic_lu(matrix.symbolic(), Default::default())
             .map_err(|err| format!("Failed to analyze flux operator: {err:?}"))?;
         let mut numeric = NumericLu::new();
-        let mut memory =
-            MemBuffer::new(symbolic.factorize_numeric_lu_scratch::<f64>(par, Default::default()));
+        let params = Default::default();
+        let mut memory = MemBuffer::new(symbolic.factorize_numeric_lu_scratch::<f64>(par, params));
+        let stack = MemStack::new(&mut memory);
         symbolic
-            .factorize_numeric_lu(
-                &mut numeric,
-                matrix.as_ref(),
-                par,
-                MemStack::new(&mut memory),
-                Default::default(),
-            )
+            .factorize_numeric_lu(&mut numeric, matrix.as_ref(), par, stack, params)
             .map_err(|err| format!("Failed to factor flux operator: {err:?}"))?;
         Ok(Self { symbolic, numeric })
     }
@@ -102,12 +95,9 @@ impl FluxSolver {
             return Err("Flux solve workspace is too small");
         }
         // These numeric and symbolic factors are constructed together.
-        LuRef::new_unchecked(&self.symbolic, &self.numeric).solve_in_place_with_conj(
-            Conj::No,
-            MatMut::from_column_major_slice_mut(rhs, self.size(), nrhs),
-            Par::Seq,
-            scratch,
-        );
+        let lu = LuRef::new_unchecked(&self.symbolic, &self.numeric);
+        let rhs = MatMut::from_column_major_slice_mut(rhs, self.size(), nrhs);
+        lu.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, scratch);
         Ok(())
     }
 }
@@ -120,17 +110,14 @@ fn check_regular_spacing(grid: &[f64], step: f64) -> Result<(), &'static str> {
     if !step.is_finite() || step == 0.0 || grid.iter().any(|x| !x.is_finite()) {
         return Err("Grid spacing must be finite and nonzero");
     }
-    if grid
-        .windows(2)
-        .any(|w| ((w[1] - w[0]) / step - 1.0).abs() >= GRID_SPACING_TOLERANCE)
-    {
+    let irregular = |w: &[f64]| ((w[1] - w[0]) / step - 1.0).abs() >= GRID_SPACING_TOLERANCE;
+    if grid.windows(2).any(irregular) {
         return Err("This method is only implemented for a regular grid");
     }
     Ok(())
 }
 
-fn regular_grid(grids: (&[f64], &[f64])) -> Result<(f64, f64), &'static str> {
-    let (r, z) = grids;
+fn regular_grid((r, z): (&[f64], &[f64])) -> Result<(f64, f64), &'static str> {
     if r.len() < 7 || z.len() < 7 {
         return Err("rgrid and zgrid must each have at least 7 points");
     }
@@ -150,45 +137,48 @@ fn regular_grid(grids: (&[f64], &[f64])) -> Result<(f64, f64), &'static str> {
     Ok((dr, dz))
 }
 
-fn check_rhs(
-    grids: (&[f64], &[f64]),
-    current_density: &[f64],
-    source_filaments: &mut [(f64, f64, f64)],
-    out: &[f64],
-) -> Result<usize, &'static str> {
-    let (dr, dz) = regular_grid(grids)?;
-    let n = mesh_len(grids)?;
-    check_length!(n, current_density, out);
-    let nz = grids.1.len();
-    let mut nsources = 0;
-    for (index, current) in current_density.iter().enumerate() {
-        if *current != 0.0 {
-            if index < nz || index >= n - nz || index % nz == 0 || index % nz == nz - 1 {
+fn assemble_rhs(
+    (r, z): (&[f64], &[f64]),
+    density: &[f64],
+    workspace: &mut [(f64, f64, f64)],
+    out: &mut [f64],
+    par: bool,
+) -> Result<(), &'static str> {
+    let (dr, dz) = regular_grid((r, z))?;
+    let n = mesh_len((r, z))?;
+    check_length!(n, density, out);
+    let nz = z.len();
+    let boundary = |k: usize| k < nz || k >= n - nz || k.is_multiple_of(nz) || k % nz == nz - 1;
+    let mut count = 0;
+    for (k, &j) in density.iter().enumerate() {
+        if j != 0.0 {
+            if boundary(k) {
                 return Err("current_density must be zero on the finite-difference boundary");
             }
-            *source_filaments
-                .get_mut(nsources)
-                .ok_or("Source-filament workspace is too small")? =
-                (grids.0[index / nz], grids.1[index % nz], dr * dz * current);
-            nsources += 1;
+            let source = workspace
+                .get_mut(count)
+                .ok_or("Source-filament workspace is too small")?;
+            *source = (r[k / nz], z[k % nz], dr * dz * j);
+            count += 1;
         }
     }
-    Ok(nsources)
-}
-
-fn flux_rhs_value(
-    grids: (&[f64], &[f64]),
-    current_density: &[f64],
-    source_filaments: &[(f64, f64, f64)],
-    index: usize,
-) -> f64 {
-    let (r, z) = grids;
-    let (i, j) = (index / z.len(), index % z.len());
-    if i > 0 && i + 1 < r.len() && j > 0 && j + 1 < z.len() {
-        return -TAU * MU_0 * r[i] * current_density[index];
+    let sources = &workspace[..count];
+    let fill = |(k, value): (usize, &mut f64)| {
+        let radius = r[k / nz];
+        *value = if boundary(k) {
+            let obs = (radius, z[k % nz]);
+            let potential = |&s| vector_potential_circular_filament_scalar(s, obs);
+            TAU * radius * sources.iter().map(potential).sum::<f64>()
+        } else {
+            -TAU * MU_0 * radius * density[k]
+        };
+    };
+    if par {
+        out.par_iter_mut().enumerate().for_each(fill);
+    } else {
+        out.iter_mut().enumerate().for_each(fill);
     }
-    let potential = |&source| vector_potential_circular_filament_scalar(source, (r[i], z[j]));
-    TAU * r[i] * source_filaments.iter().map(potential).sum::<f64>()
+    Ok(())
 }
 
 /// Build `-2 pi mu0 r Jtor` with circular-filament flux on the boundary, without allocation.
@@ -206,12 +196,7 @@ pub fn flux_rhs(
     source_filaments: &mut [(f64, f64, f64)],
     out: &mut [f64],
 ) -> Result<(), &'static str> {
-    let nsources = check_rhs(grids, current_density, source_filaments, out)?;
-    let sources = &source_filaments[..nsources];
-    for (index, value) in out.iter_mut().enumerate() {
-        *value = flux_rhs_value(grids, current_density, sources, index);
-    }
-    Ok(())
+    assemble_rhs(grids, current_density, source_filaments, out, false)
 }
 
 /// Parallel version of [`flux_rhs`], with the same inputs and output storage.
@@ -221,12 +206,7 @@ pub fn flux_rhs_par(
     source_filaments: &mut [(f64, f64, f64)],
     out: &mut [f64],
 ) -> Result<(), &'static str> {
-    let nsources = check_rhs(grids, current_density, source_filaments, out)?;
-    let sources = &source_filaments[..nsources];
-    out.par_iter_mut().enumerate().for_each(|(index, value)| {
-        *value = flux_rhs_value(grids, current_density, sources, index);
-    });
-    Ok(())
+    assemble_rhs(grids, current_density, source_filaments, out, true)
 }
 
 /// Sum `psi[target] = cell_area * sum(J[source] * table[source, target])` without allocation.
@@ -244,10 +224,8 @@ pub fn sum_flux_tables(
     tables: &[f64],
     out: &mut [f64],
 ) -> Result<(), &'static str> {
-    if current_density.len().checked_mul(out.len()) != Some(tables.len()) {
-        return Err("Table length must match source and target counts");
-    }
-    sum_table_chunk(current_density, cell_area, tables, out.len(), 0, out);
+    let sum = table_chunk_sum(current_density, cell_area, tables, out.len())?;
+    sum(0, out);
     Ok(())
 }
 
@@ -258,34 +236,34 @@ pub fn sum_flux_tables_par(
     tables: &[f64],
     out: &mut [f64],
 ) -> Result<(), &'static str> {
-    let nout = out.len();
-    if current_density.len().checked_mul(nout) != Some(tables.len()) {
-        return Err("Table length must match source and target counts");
-    }
-    let chunk = chunksize(nout);
-    out.par_chunks_mut(chunk).enumerate().for_each(|(i, out)| {
-        sum_table_chunk(current_density, cell_area, tables, nout, i * chunk, out);
-    });
+    let sum = table_chunk_sum(current_density, cell_area, tables, out.len())?;
+    let chunk = chunksize(out.len());
+    out.par_chunks_mut(chunk)
+        .enumerate()
+        .for_each(|(i, out)| sum(i * chunk, out));
     Ok(())
 }
 
-fn sum_table_chunk(
-    current_density: &[f64],
+fn table_chunk_sum(
+    density: &[f64],
     cell_area: f64,
     tables: &[f64],
-    nout: usize,
-    offset: usize,
-    out: &mut [f64],
-) {
-    out.fill(0.0);
-    let count = out.len();
-    for (source, density) in current_density.iter().copied().enumerate() {
-        let current = cell_area * density;
-        let start = source * nout + offset;
-        for (value, coefficient) in out.iter_mut().zip(&tables[start..start + count]) {
-            *value += current * coefficient;
-        }
+    n: usize,
+) -> Result<impl Fn(usize, &mut [f64]), &'static str> {
+    if density.len().checked_mul(n) != Some(tables.len()) {
+        return Err("Table length must match source and target counts");
     }
+    Ok(move |offset: usize, out: &mut [f64]| {
+        out.fill(0.0);
+        let count = out.len();
+        for (source, &j) in density.iter().enumerate() {
+            let current = cell_area * j;
+            let start = source * n + offset;
+            for (value, coefficient) in out.iter_mut().zip(&tables[start..start + count]) {
+                *value += current * coefficient;
+            }
+        }
+    })
 }
 
 /// Fourth-order gradient on a regular rectangular mesh, without allocation.
@@ -307,8 +285,7 @@ pub fn gradient_order4(
     }
     let n = mesh_len(grids)?;
     check_length!(n, values, out.0, out.1);
-    let dx = grids.0[1] - grids.0[0];
-    let dy = grids.1[1] - grids.1[0];
+    let [dx, dy] = [grids.0, grids.1].map(|axis| axis[1] - axis[0]);
     check_regular_spacing(grids.0, dx)?;
     check_regular_spacing(grids.1, dy)?;
     let values = ArrayView2::from_shape((nx, ny), values).unwrap();
@@ -403,8 +380,7 @@ pub fn self_inductance_distributed_axisymmetric_conductor(
             (b_part.0[index].powi(2) + b_part.1[index].powi(2)) * volume * mask[index];
     }
     let internal = energy_integral / (MU_0 * current.powi(2));
-    let mut edge_flux = 0.0;
-    let mut edge_length = 0.0;
+    let (mut edge_flux, mut edge_length) = (0.0, 0.0);
     for (r, z) in edge_path.0.windows(2).zip(edge_path.1.windows(2)) {
         let length = ((r[1] - r[0]).powi(2) + (z[1] - z[0]).powi(2)).sqrt();
         edge_flux += length * interpolator.interp_one([r[0], z[0]])?;

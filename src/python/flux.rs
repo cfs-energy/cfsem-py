@@ -1,5 +1,6 @@
 //! NumPy bindings for axisymmetric flux, field recovery, and inductance.
 
+use super::slices;
 use crate::physics::flux_solver as flux;
 use faer::Par;
 use faer::dyn_stack::{MemBuffer, MemStack};
@@ -71,7 +72,7 @@ fn axes<'a>([r, z]: &'a [Reals; 2]) -> PyResult<(&'a [f64], &'a [f64])> {
     if !vector(r) || !vector(z) {
         return invalid("Expected a coordinate vector");
     }
-    Ok((r.0.as_slice()?, z.0.as_slice()?))
+    Ok(slices!(r.0, z.0))
 }
 
 /// Reusable sparse LU factors for the fourth-order Grad–Shafranov operator.
@@ -173,15 +174,14 @@ fn solve_flux_axisymmetric<'py>(
             "Meshes and current_density must all have shape ({nr}, {nz})"
         ));
     }
+    let (rm, zm, density) = slices!(rm.0, zm.0, current_density.0);
     let close = |(&a, &b): (&f64, &f64)| (a - b).abs() <= 1e-6 * (1.0 + b.abs());
-    if nr == 0
-        || nz == 0
-        || !rm.0.as_slice()?.iter().step_by(nz).zip(r).all(close)
-        || !zm.0.as_slice()?.iter().zip(z).all(close)
+    if density.is_empty()
+        || !rm.iter().step_by(nz).zip(r).all(close)
+        || !zm.iter().zip(z).all(close)
     {
         return invalid("Meshes must be consistent with grids and use indexing='ij'");
     }
-    let density = current_density.0.as_slice()?;
     let mut rhs = vec![0.0; density.len()];
     py.detach(|| {
         let count = density.iter().filter(|&&j| j != 0.0).count();
@@ -219,16 +219,15 @@ fn sum_flux_tables<'py>(
     #[pyo3(from_py_with = real_scalar)] cell_area: f64,
     tables: Reals,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let density = current_density.0.as_slice()?;
+    let (density, coefficients) = slices!(current_density.0, tables.0);
     let &[nr, nz] = current_density.0.shape() else {
         return invalid("current_density must be two-dimensional");
     };
     if tables.0.shape() != [nr, nz, nr, nz] && tables.0.shape() != [density.len(), nr, nz] {
         return invalid("tables must have shape (nr, nz, nr, nz) or (nr*nz, nr, nz)");
     }
-    let tables = tables.0.as_slice()?;
     let mut out = vec![0.0; density.len()];
-    py.detach(|| flux::sum_flux_tables_par(density, cell_area, tables, &mut out))
+    py.detach(|| flux::sum_flux_tables_par(density, cell_area, coefficients, &mut out))
         .map_err(PyValueError::new_err)?;
     PyArray1::from_vec(py, out).reshape([nr, nz])
 }
@@ -246,9 +245,8 @@ fn mesh_derivatives(values: Reals, meshes: [Reals; 2], field: bool) -> PyResult<
     if nx == 0 || ny == 0 {
         return invalid("Each grid dimension must have at least 6 points");
     }
-    let values = values.0.as_slice()?;
-    let xmesh = xmesh.0.as_slice()?;
-    let ys = &ymesh.0.as_slice()?[..ny];
+    let (values, xmesh, ymesh) = slices!(values.0, xmesh.0, ymesh.0);
+    let ys = &ymesh[..ny];
     let (mut dx, mut dy) = (vec![0.0; values.len()], vec![0.0; values.len()]);
     py.detach(|| {
         let xs: Vec<_> = xmesh.iter().step_by(ny).copied().collect();
@@ -336,10 +334,9 @@ fn self_inductance_distributed_axisymmetric_conductor(
     if inputs.any(|a| a.0.shape() != shape) {
         return invalid("Mesh, fields, flux, and mask must have shape (nr, nz)");
     }
-    let mesh = (mesh[0].0.as_slice()?, mesh[1].0.as_slice()?);
-    let b_part = (b_part[0].0.as_slice()?, b_part[1].0.as_slice()?);
-    let psi_part = psi_part.0.as_slice()?;
-    let mask = mask.0.as_slice()?;
+    let mesh = slices!(mesh[0].0, mesh[1].0);
+    let b_part = slices!(b_part[0].0, b_part[1].0);
+    let (psi_part, mask) = slices!(psi_part.0, mask.0);
     let edge_path = axes(&edge_path)?;
     py.detach(|| {
         flux::self_inductance_distributed_axisymmetric_conductor(

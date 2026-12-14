@@ -27,14 +27,10 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 // Check before conversion: NumPy can cast complex arrays to float and discard the imaginary part.
 fn real_array<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyUntypedArray>> {
-    let a = match obj.cast_exact::<PyUntypedArray>() {
-        Ok(a) => a.clone(),
-        Err(_) => obj
-            .py()
-            .import("numpy")?
-            .call_method1("asarray", (obj,))?
-            .cast_into()?,
-    };
+    let a = obj.cast_exact::<PyUntypedArray>().cloned().or_else(|_| {
+        let a = obj.py().import("numpy")?.call_method1("asarray", (obj,))?;
+        a.cast_into().map_err(PyErr::from)
+    })?;
     if !matches!(a.dtype().kind(), b'b' | b'i' | b'u' | b'f') {
         return Err(PyTypeError::new_err("Expected real numeric values"));
     }
@@ -49,33 +45,31 @@ fn real_scalar(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
 }
 
 /// Borrow aligned C-order float64 inputs. NumPy converts other real inputs at the binding.
-struct RealArray<'py>(PyReadonlyArrayDyn<'py, f64>);
+struct Reals<'py>(PyReadonlyArrayDyn<'py, f64>);
 
-impl<'py> FromPyObject<'_, 'py> for RealArray<'py> {
+impl<'py> FromPyObject<'_, 'py> for Reals<'py> {
     type Error = PyErr;
 
     fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        if let Ok(a) = obj.cast::<PyArrayDyn<f64>>()
-            && a.is_c_contiguous()
-            && a.is_aligned()
-        {
-            return Ok(Self(a.try_readonly()?));
+        match obj.cast::<PyArrayDyn<f64>>() {
+            Ok(a) if a.is_c_contiguous() && a.is_aligned() => Ok(Self(a.try_readonly()?)),
+            _ => {
+                let np = obj.py().import("numpy")?;
+                let a = np.call_method1("require", (real_array(&obj)?, "float64", "CA"))?;
+                Ok(Self(a.extract()?))
+            }
         }
-        let a = real_array(&obj)?;
-        Ok(Self(
-            obj.py()
-                .import("numpy")?
-                .call_method1("require", (a, "float64", "CA"))?
-                .extract()?,
-        ))
     }
 }
 
-fn axes<'a>([r, z]: &'a [RealArray; 2]) -> PyResult<(&'a [f64], &'a [f64])> {
-    for axis in [r, z] {
-        if !matches!(axis.0.shape(), [_] | [1, _] | [_, 1]) {
-            return Err(PyValueError::new_err("Expected a coordinate vector"));
-        }
+fn invalid<T>(message: impl Into<String>) -> PyResult<T> {
+    Err(PyValueError::new_err(message.into()))
+}
+
+fn axes<'a>([r, z]: &'a [Reals; 2]) -> PyResult<(&'a [f64], &'a [f64])> {
+    let vector = |a: &Reals| matches!(a.0.shape(), [_] | [1, _] | [_, 1]);
+    if !vector(r) || !vector(z) {
+        return invalid("Expected a coordinate vector");
     }
     Ok((r.0.as_slice()?, z.0.as_slice()?))
 }
@@ -96,19 +90,15 @@ struct PyFluxSolver {
 /// Returns:
 ///     A callable that solves Delta* psi = rhs for shape (nr*nz,) or (nr*nz, k).
 ///     Set the interior RHS to -2 pi mu0 r Jtor and the boundary to the prescribed flux.
-#[pyfunction]
-#[pyo3(signature = (grids, *, par=true))]
-fn flux_solver(py: Python<'_>, grids: [RealArray; 2], par: bool) -> PyResult<PyFluxSolver> {
+#[pyfunction(signature = (grids, *, par=true))]
+fn flux_solver(py: Python<'_>, grids: [Reals; 2], par: bool) -> PyResult<PyFluxSolver> {
     let grids = axes(&grids)?;
     let par = if par { Par::rayon(0) } else { Par::Seq };
     let inner = py
         .detach(|| flux::FluxSolver::new_with_parallelism(grids, par))
         .map_err(PyValueError::new_err)?;
-    let memory = MemBuffer::new(inner.solve_scratch(1));
-    Ok(PyFluxSolver {
-        inner,
-        workspaces: Mutex::new(vec![memory]),
-    })
+    let workspaces = Mutex::new(vec![MemBuffer::new(inner.solve_scratch(1))]);
+    Ok(PyFluxSolver { inner, workspaces })
 }
 
 impl PyFluxSolver {
@@ -116,19 +106,15 @@ impl PyFluxSolver {
         let required = self.inner.solve_scratch(nrhs);
         py.detach(|| {
             // Release the pool lock before solving so concurrent calls can share the factors.
-            let pool = || {
-                self.workspaces
-                    .lock()
-                    .map_err(|_| "Flux solve workspace lock is poisoned")
-            };
+            let lock_error = "Flux solve workspace lock is poisoned";
+            let pool = || self.workspaces.lock().map_err(|_| lock_error);
             let cached = pool()?.pop();
             let mut memory = cached.unwrap_or_else(|| MemBuffer::new(required));
             if !MemStack::new(&mut memory).can_hold(required) {
                 memory = MemBuffer::new(required);
             }
-            let result = self
-                .inner
-                .solve_in_place(out, nrhs, MemStack::new(&mut memory));
+            let scratch = MemStack::new(&mut memory);
+            let result = self.inner.solve_in_place(out, nrhs, scratch);
             pool()?.push(memory);
             result
         })
@@ -139,26 +125,18 @@ impl PyFluxSolver {
 #[pymethods]
 impl PyFluxSolver {
     /// Solve a real RHS of shape (nr*nz,) or (nr*nz, k). Return flux (Wb) with the same shape.
-    fn __call__<'py>(
-        &self,
-        py: Python<'py>,
-        rhs: &Bound<'py, PyAny>,
-    ) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+    fn __call__<'py>(&self, rhs: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
         let rhs = real_array(rhs)?;
         let nrhs = match rhs.shape() {
             [n] if *n == self.inner.size() => 1,
             [n, k] if *n == self.inner.size() => *k,
-            _ => {
-                return Err(PyValueError::new_err(
-                    "RHS shape must match the flux operator",
-                ));
-            }
+            _ => return invalid("RHS shape must match the flux operator"),
         };
         // Copy once into the result. faer overwrites its column-major input.
         let out = rhs
             .call_method1("astype", ("float64", "F", "safe", false, true))?
             .cast_into::<PyArrayDyn<f64>>()?;
-        self.solve(py, out.try_readwrite()?.as_slice_mut()?, nrhs)?;
+        self.solve(rhs.py(), out.try_readwrite()?.as_slice_mut()?, nrhs)?;
         Ok(out)
     }
 }
@@ -174,13 +152,12 @@ impl PyFluxSolver {
 ///
 /// Returns:
 ///     Total poloidal flux (Wb), shape (nr, nz).
-#[pyfunction]
-#[pyo3(signature = (grids, meshes, current_density, solver=None, *, par=true))]
+#[pyfunction(signature = (grids, meshes, current_density, solver=None, *, par=true))]
 fn solve_flux_axisymmetric<'py>(
     py: Python<'py>,
-    grids: [RealArray; 2],
-    meshes: [RealArray; 2],
-    current_density: RealArray,
+    grids: [Reals; 2],
+    meshes: [Reals; 2],
+    current_density: Reals,
     solver: Option<&Bound<'py, PyAny>>,
     par: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
@@ -188,15 +165,13 @@ fn solve_flux_axisymmetric<'py>(
     let (nr, nz) = (r.len(), z.len());
     let [rm, zm] = meshes;
     let shapes = [rm.0.shape(), zm.0.shape(), current_density.0.shape()];
-    if shapes.iter().any(|&s| s != [nr, nz]) {
-        if shapes.iter().all(|&s| s == [nz, nr]) {
-            return Err(PyValueError::new_err(
-                "Meshes appear transposed. Use np.meshgrid(..., indexing='ij')",
-            ));
+    if shapes != [[nr, nz]; 3] {
+        if shapes == [[nz, nr]; 3] {
+            return invalid("Meshes appear transposed. Use np.meshgrid(..., indexing='ij')");
         }
-        return Err(PyValueError::new_err(format!(
+        return invalid(format!(
             "Meshes and current_density must all have shape ({nr}, {nz})"
-        )));
+        ));
     }
     let close = |(&a, &b): (&f64, &f64)| (a - b).abs() <= 1e-6 * (1.0 + b.abs());
     if nr == 0
@@ -204,9 +179,7 @@ fn solve_flux_axisymmetric<'py>(
         || !rm.0.as_slice()?.iter().step_by(nz).zip(r).all(close)
         || !zm.0.as_slice()?.iter().zip(z).all(close)
     {
-        return Err(PyValueError::new_err(
-            "Meshes must be consistent with grids and use indexing='ij'",
-        ));
+        return invalid("Meshes must be consistent with grids and use indexing='ij'");
     }
     let density = current_density.0.as_slice()?;
     let mut rhs = vec![0.0; density.len()];
@@ -219,16 +192,13 @@ fn solve_flux_axisymmetric<'py>(
 
     match solver {
         None => flux_solver(py, grids, par)?.solve(py, &mut rhs, 1)?,
-        Some(f) => {
-            if let Ok(lu) = f.cast::<PyFluxSolver>() {
-                lu.borrow().solve(py, &mut rhs, 1)?;
-            } else {
-                let result = f
-                    .call1((PyArray1::from_vec(py, rhs),))?
-                    .extract::<RealArray>()?;
-                return result.0.reshape([nr, nz]);
+        Some(f) => match f.cast::<PyFluxSolver>() {
+            Ok(lu) => lu.borrow().solve(py, &mut rhs, 1)?,
+            Err(_) => {
+                let result = f.call1((PyArray1::from_vec(py, rhs),))?;
+                return result.extract::<Reals>()?.0.reshape([nr, nz]);
             }
-        }
+        },
     }
     PyArray1::from_vec(py, rhs).reshape([nr, nz])
 }
@@ -245,20 +215,16 @@ fn solve_flux_axisymmetric<'py>(
 #[pyfunction]
 fn sum_flux_tables<'py>(
     py: Python<'py>,
-    current_density: RealArray,
+    current_density: Reals,
     #[pyo3(from_py_with = real_scalar)] cell_area: f64,
-    tables: RealArray,
+    tables: Reals,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let density = current_density.0.as_slice()?;
     let &[nr, nz] = current_density.0.shape() else {
-        return Err(PyValueError::new_err(
-            "current_density must be two-dimensional",
-        ));
+        return invalid("current_density must be two-dimensional");
     };
     if tables.0.shape() != [nr, nz, nr, nz] && tables.0.shape() != [density.len(), nr, nz] {
-        return Err(PyValueError::new_err(
-            "tables must have shape (nr, nz, nr, nz) or (nr*nz, nr, nz)",
-        ));
+        return invalid("tables must have shape (nr, nz, nr, nz) or (nr*nz, nr, nz)");
     }
     let tables = tables.0.as_slice()?;
     let mut out = vec![0.0; density.len()];
@@ -267,26 +233,18 @@ fn sum_flux_tables<'py>(
     PyArray1::from_vec(py, out).reshape([nr, nz])
 }
 
-type MatrixPair<'py> = (Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>);
+type MatrixPair = (Py<PyArray2<f64>>, Py<PyArray2<f64>>);
 
-fn mesh_derivatives<'py>(
-    py: Python<'py>,
-    values: RealArray,
-    xmesh: RealArray,
-    ymesh: RealArray,
-    field: bool,
-) -> PyResult<MatrixPair<'py>> {
+fn mesh_derivatives(values: Reals, meshes: [Reals; 2], field: bool) -> PyResult<MatrixPair> {
+    let [xmesh, ymesh] = meshes;
+    let py = values.0.py();
     let shape = values.0.shape();
     if shape.len() != 2 || xmesh.0.shape() != shape || ymesh.0.shape() != shape {
-        return Err(PyValueError::new_err(
-            "values and coordinate meshes must have the same 2D shape",
-        ));
+        return invalid("values and coordinate meshes must have the same 2D shape");
     }
     let (nx, ny) = (shape[0], shape[1]);
     if nx == 0 || ny == 0 {
-        return Err(PyValueError::new_err(
-            "Each grid dimension must have at least 6 points",
-        ));
+        return invalid("Each grid dimension must have at least 6 points");
     }
     let values = values.0.as_slice()?;
     let xmesh = xmesh.0.as_slice()?;
@@ -305,10 +263,8 @@ fn mesh_derivatives<'py>(
         kernel(values, (&xs, ys), (&mut dx, &mut dy))
     })
     .map_err(PyValueError::new_err)?;
-    Ok((
-        PyArray1::from_vec(py, dx).reshape([nx, ny])?,
-        PyArray1::from_vec(py, dy).reshape([nx, ny])?,
-    ))
+    let matrix = |v| PyArray1::from_vec(py, v).reshape([nx, ny]);
+    Ok((matrix(dx)?.unbind(), matrix(dy)?.unbind()))
 }
 
 /// Differentiate a real 2D field with fourth-order finite differences.
@@ -321,13 +277,8 @@ fn mesh_derivatives<'py>(
 /// Returns:
 ///     (dz/dx, dz/dy) in field units per meter. Each axis requires at least 6 points.
 #[pyfunction]
-fn gradient_order4<'py>(
-    py: Python<'py>,
-    z: RealArray,
-    xmesh: RealArray,
-    ymesh: RealArray,
-) -> PyResult<MatrixPair<'py>> {
-    mesh_derivatives(py, z, xmesh, ymesh, false)
+fn gradient_order4(z: Reals, xmesh: Reals, ymesh: Reals) -> PyResult<MatrixPair> {
+    mesh_derivatives(z, [xmesh, ymesh], false)
 }
 
 /// Recover Br = -dpsi/dz / (2 pi r) and Bz = dpsi/dr / (2 pi r) to fourth order.
@@ -342,13 +293,8 @@ fn gradient_order4<'py>(
 /// Returns:
 ///     (Br, Bz) in T. Each axis requires at least 6 points.
 #[pyfunction]
-fn calc_flux_density_from_flux<'py>(
-    py: Python<'py>,
-    psi: RealArray,
-    rmesh: RealArray,
-    zmesh: RealArray,
-) -> PyResult<MatrixPair<'py>> {
-    mesh_derivatives(py, psi, rmesh, zmesh, true)
+fn calc_flux_density_from_flux(psi: Reals, rmesh: Reals, zmesh: Reals) -> PyResult<MatrixPair> {
+    mesh_derivatives(psi, [rmesh, zmesh], true)
 }
 
 /// Compute Li = integral(Bp² dV) / (mu0 I²) and Le = mean_edge(psi) / I.
@@ -376,22 +322,19 @@ fn calc_flux_density_from_flux<'py>(
 #[pyfunction]
 fn self_inductance_distributed_axisymmetric_conductor(
     #[pyo3(from_py_with = real_scalar)] current: f64,
-    grid: [RealArray; 2],
-    mesh: [RealArray; 2],
-    b_part: [RealArray; 2],
-    psi_part: RealArray,
-    mask: RealArray,
-    edge_path: [RealArray; 2],
+    grid: [Reals; 2],
+    mesh: [Reals; 2],
+    b_part: [Reals; 2],
+    psi_part: Reals,
+    mask: Reals,
+    edge_path: [Reals; 2],
 ) -> PyResult<(f64, f64, f64)> {
     let py = psi_part.0.py();
     let grid = axes(&grid)?;
     let shape = [grid.0.len(), grid.1.len()];
-    for a in mesh.iter().chain(&b_part).chain([&psi_part, &mask]) {
-        if a.0.shape() != shape {
-            return Err(PyValueError::new_err(
-                "Mesh, fields, flux, and mask must have shape (nr, nz)",
-            ));
-        }
+    let mut inputs = mesh.iter().chain(&b_part).chain([&psi_part, &mask]);
+    if inputs.any(|a| a.0.shape() != shape) {
+        return invalid("Mesh, fields, flux, and mask must have shape (nr, nz)");
     }
     let mesh = (mesh[0].0.as_slice()?, mesh[1].0.as_slice()?);
     let b_part = (b_part[0].0.as_slice()?, b_part[1].0.as_slice()?);

@@ -56,7 +56,6 @@ from cfsem.flux_solver import (
     flux_solver,
     gradient_order4,
     solve_flux_axisymmetric,
-    sum_flux_tables,
 )
 from cfsem.types import Array3xN
 
@@ -95,7 +94,6 @@ __all__ = [
     "calc_flux_density_from_flux",
     "flux_solver",
     "solve_flux_axisymmetric",
-    "sum_flux_tables",
     "filament_helix_path",
     "inductance_linear_filaments",
     "inductance_linear_filaments_sparse",

@@ -1,6 +1,10 @@
 //! Axisymmetric flux, field recovery, and distributed-conductor inductance.
 //!
 //! Mesh values use row-major `(nr, nz)` ordering, with the z index varying fastest.
+//!
+//! For precomputed flux (Wb/A), each table row gives the response to one source cell.
+//! Start with a zeroed `ndarray` for the flux (Wb). For each source density `j` (A/m²)
+//! and its row, use `psi.scaled_add(j * cell_area, &row)`.
 
 use core::f64::consts::TAU;
 
@@ -14,7 +18,7 @@ use rayon::prelude::*;
 
 use super::circular_filament::vector_potential_circular_filament_scalar;
 use super::gradshafranov::{DDX_CENTRAL, DDX_FWD, gs_operator_order4};
-use crate::{MU_0, chunksize, macros::check_length};
+use crate::{MU_0, macros::check_length};
 
 /// Maximum relative deviation from the reference grid spacing.
 const GRID_SPACING_TOLERANCE: f64 = 1e-6;
@@ -107,11 +111,9 @@ fn mesh_len((r, z): (&[f64], &[f64])) -> Result<usize, &'static str> {
 }
 
 fn check_regular_spacing(grid: &[f64], step: f64) -> Result<(), &'static str> {
-    if !step.is_finite() || step == 0.0 || grid.iter().any(|x| !x.is_finite()) {
-        return Err("Grid spacing must be finite and nonzero");
-    }
-    let irregular = |w: &[f64]| ((w[1] - w[0]) / step - 1.0).abs() >= GRID_SPACING_TOLERANCE;
-    if grid.windows(2).any(irregular) {
+    // A zero or nonfinite step also fails the relative error test.
+    let regular = |w: &[f64]| ((w[1] - w[0]) / step - 1.0).abs() < GRID_SPACING_TOLERANCE;
+    if !grid.windows(2).all(regular) {
         return Err("This method is only implemented for a regular grid");
     }
     Ok(())
@@ -204,63 +206,6 @@ pub fn flux_rhs_par(
     out: &mut [f64],
 ) -> Result<(), &'static str> {
     assemble_rhs(grids, current_density, source_filaments, out, true)
-}
-
-/// Sum `psi[target] = cell_area * sum(J[source] * table[source, target])` without allocation.
-///
-/// * `current_density`: (A/m²) flattened source mesh.
-/// * `cell_area`: (m²) source-cell area.
-/// * `tables`: (Wb/A) source-major rows, one output mesh per source cell.
-/// * `out`: (Wb) overwritten output mesh. Its length sets the number of targets.
-///
-/// # Errors
-/// * Table length differs from `current_density.len() * out.len()`.
-pub fn sum_flux_tables(
-    current_density: &[f64],
-    cell_area: f64,
-    tables: &[f64],
-    out: &mut [f64],
-) -> Result<(), &'static str> {
-    let sum = table_chunk_sum(current_density, cell_area, tables, out.len())?;
-    sum(0, out);
-    Ok(())
-}
-
-/// Parallel version of [`sum_flux_tables`], split over disjoint output slices.
-pub fn sum_flux_tables_par(
-    current_density: &[f64],
-    cell_area: f64,
-    tables: &[f64],
-    out: &mut [f64],
-) -> Result<(), &'static str> {
-    let sum = table_chunk_sum(current_density, cell_area, tables, out.len())?;
-    let chunk = chunksize(out.len());
-    out.par_chunks_mut(chunk)
-        .enumerate()
-        .for_each(|(i, out)| sum(i * chunk, out));
-    Ok(())
-}
-
-fn table_chunk_sum(
-    density: &[f64],
-    cell_area: f64,
-    tables: &[f64],
-    n: usize,
-) -> Result<impl Fn(usize, &mut [f64]), &'static str> {
-    if density.len().checked_mul(n) != Some(tables.len()) {
-        return Err("Table length must match source and target counts");
-    }
-    Ok(move |offset: usize, out: &mut [f64]| {
-        out.fill(0.0);
-        let count = out.len();
-        for (source, &j) in density.iter().enumerate() {
-            let current = cell_area * j;
-            let start = source * n + offset;
-            for (value, coefficient) in out.iter_mut().zip(&tables[start..start + count]) {
-                *value += current * coefficient;
-            }
-        }
-    })
 }
 
 /// Fourth-order gradient on a regular rectangular mesh, without allocation.
@@ -467,20 +412,6 @@ mod tests {
             assert!((dx[k] + dz[k] / (TAU * r)).abs() < 1e-12);
             assert!((dy[k] - dr[k] / (TAU * r)).abs() < 1e-12);
         }
-    }
-
-    #[test]
-    fn table_sums_match_signed_contraction_and_reuse_outputs() {
-        let current_density = [2.0, -3.0, 0.0];
-        let tables = [1.0, 2.0, 3.0, 4.0, 0.5, 1.5, 2.5, 3.5, 8.0, 7.0, 6.0, 5.0];
-        let (mut serial, mut parallel) = ([f64::NAN; 4], [f64::NAN; 4]);
-        sum_flux_tables(&current_density, 0.25, &tables, &mut serial).unwrap();
-        sum_flux_tables_par(&current_density, 0.25, &tables, &mut parallel).unwrap();
-        assert_eq!(serial, [0.125, -0.125, -0.375, -0.625]);
-        assert_eq!(serial, parallel);
-        sum_flux_tables(&[0.0; 3], 0.25, &tables, &mut serial).unwrap();
-        assert_eq!(serial, [0.0; 4]);
-        assert!(sum_flux_tables(&current_density, 0.25, &tables[..11], &mut serial).is_err());
     }
 
     #[test]

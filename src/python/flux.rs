@@ -1,6 +1,6 @@
 //! NumPy bindings for axisymmetric flux, field recovery, and inductance.
 
-use super::slices;
+use super::{add_functions, slices};
 use crate::physics::flux_solver as flux;
 use faer::Par;
 use faer::dyn_stack::{MemBuffer, MemStack};
@@ -15,15 +15,15 @@ use std::sync::Mutex;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFluxSolver>()?;
-    m.add_function(wrap_pyfunction!(flux_solver, m)?)?;
-    m.add_function(wrap_pyfunction!(solve_flux_axisymmetric, m)?)?;
-    m.add_function(wrap_pyfunction!(sum_flux_tables, m)?)?;
-    m.add_function(wrap_pyfunction!(gradient_order4, m)?)?;
-    m.add_function(wrap_pyfunction!(calc_flux_density_from_flux, m)?)?;
-    m.add_function(wrap_pyfunction!(
+    add_functions!(
+        m,
+        flux_solver,
+        solve_flux_axisymmetric,
+        gradient_order4,
+        calc_flux_density_from_flux,
         self_inductance_distributed_axisymmetric_conductor,
-        m
-    )?)
+    );
+    Ok(())
 }
 
 // Check the dtype before conversions that can silently discard the imaginary part.
@@ -198,38 +198,12 @@ fn solve_flux_axisymmetric<'py>(
     PyArray1::from_vec(py, rhs).reshape([nr, nz])
 }
 
-/// Sum source-cell flux responses weighted by current density and cell area.
-///
-/// Args:
-///     current_density: Signed toroidal current density (A/m²), shape (nr, nz).
-///     cell_area: Source cell area (m²).
-///     tables: Flux per unit current (Wb/A), shape (nr, nz, nr, nz) or (nr*nz, nr, nz).
-///
-/// Returns:
-///     Total poloidal flux (Wb), shape (nr, nz).
-#[pyfunction]
-fn sum_flux_tables<'py>(
-    py: Python<'py>,
-    current_density: Reals,
-    #[pyo3(from_py_with = real_scalar)] cell_area: f64,
-    tables: Reals,
-) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let (density, coefficients) = slices!(current_density.0, tables.0);
-    let &[nr, nz] = current_density.0.shape() else {
-        return invalid("current_density must be two-dimensional");
-    };
-    if tables.0.shape() != [nr, nz, nr, nz] && tables.0.shape() != [density.len(), nr, nz] {
-        return invalid("tables must have shape (nr, nz, nr, nz) or (nr*nz, nr, nz)");
-    }
-    let mut out = vec![0.0; density.len()];
-    py.detach(|| flux::sum_flux_tables_par(density, cell_area, coefficients, &mut out))
-        .map_err(PyValueError::new_err)?;
-    PyArray1::from_vec(py, out).reshape([nr, nz])
-}
-
 type MatrixPair = (Py<PyArray2<f64>>, Py<PyArray2<f64>>);
 
-fn mesh_derivatives(values: Reals, meshes: [Reals; 2], field: bool) -> PyResult<MatrixPair> {
+type Derivative =
+    fn(&[f64], (&[f64], &[f64]), (&mut [f64], &mut [f64])) -> Result<(), &'static str>;
+
+fn mesh_derivatives(values: Reals, meshes: [Reals; 2], kernel: Derivative) -> PyResult<MatrixPair> {
     let [xmesh, ymesh] = meshes;
     let py = values.0.py();
     let shape = values.0.shape();
@@ -245,11 +219,6 @@ fn mesh_derivatives(values: Reals, meshes: [Reals; 2], field: bool) -> PyResult<
     let (mut dx, mut dy) = (vec![0.0; values.len()], vec![0.0; values.len()]);
     py.detach(|| {
         let xs: Vec<_> = xmesh.iter().step_by(ny).copied().collect();
-        let kernel = if field {
-            flux::calc_flux_density_from_flux
-        } else {
-            flux::gradient_order4
-        };
         kernel(values, (&xs, ys), (&mut dx, &mut dy))
     })
     .map_err(PyValueError::new_err)?;
@@ -268,7 +237,7 @@ fn mesh_derivatives(values: Reals, meshes: [Reals; 2], field: bool) -> PyResult<
 ///     (dz/dx, dz/dy) in field units per meter. Each axis requires at least 6 points.
 #[pyfunction]
 fn gradient_order4(z: Reals, xmesh: Reals, ymesh: Reals) -> PyResult<MatrixPair> {
-    mesh_derivatives(z, [xmesh, ymesh], false)
+    mesh_derivatives(z, [xmesh, ymesh], flux::gradient_order4)
 }
 
 /// Recover Br = -dpsi/dz / (2 pi r) and Bz = dpsi/dr / (2 pi r) to fourth order.
@@ -284,7 +253,7 @@ fn gradient_order4(z: Reals, xmesh: Reals, ymesh: Reals) -> PyResult<MatrixPair>
 ///     (Br, Bz) in T. Each axis requires at least 6 points.
 #[pyfunction]
 fn calc_flux_density_from_flux(psi: Reals, rmesh: Reals, zmesh: Reals) -> PyResult<MatrixPair> {
-    mesh_derivatives(psi, [rmesh, zmesh], true)
+    mesh_derivatives(psi, [rmesh, zmesh], flux::calc_flux_density_from_flux)
 }
 
 /// Compute Li = integral(Bp² dV) / (mu0 I²) and Le = mean_edge(psi) / I.

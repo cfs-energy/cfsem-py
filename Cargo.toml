@@ -22,7 +22,7 @@ pyo3 = { version = "0.29.2", features = ["extension-module", "abi3-py310", "gene
 numpy = { version="0.29.0", optional=true }  # This must match pyo3 version!
 # Keep this version aligned with numpy's ndarray dependency. Enabling rayon on
 # the shared crate instance provides Zip::par_for_each to the Python bindings.
-ndarray = { version="0.17.2", features=["rayon"], optional=true }
+ndarray = { version="0.17.2", features=["rayon"] }
 
 nalgebra = "^0.34.2"
 rayon = "^1.12.0"
@@ -51,6 +51,8 @@ codegen-units = 16
 
 [features]
 default = []
+# Compatibility flag for Cargo callers. Array operations are always enabled.
+ndarray = []
 python = ["pyo3", "numpy", "ndarray"]
 
 [[bench]]

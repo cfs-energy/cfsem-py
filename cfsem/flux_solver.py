@@ -84,7 +84,7 @@ def calc_flux_density_from_flux(psi: NDArray, rmesh: NDArray, zmesh: NDArray) ->
     return _apply_mesh_operator(_calc_flux_density_from_flux, psi, rmesh, zmesh)
 
 
-def flux_solver(grids: tuple[NDArray, NDArray]) -> Callable[[NDArray], NDArray]:
+def flux_solver(grids: tuple[NDArray, NDArray], *, par: bool = True) -> Callable[[NDArray], NDArray]:
     """
     Linear solver for extracting a flux field from a toroidal current density distribution
     using a 4th-order finite difference approximation of the Grad-Shafranov PDE.
@@ -96,13 +96,14 @@ def flux_solver(grids: tuple[NDArray, NDArray]) -> Callable[[NDArray], NDArray]:
         grids: [m] regular 1D r,z grids. The fourth-order Grad-Shafranov stencil
             requires strictly increasing grids with positive radius and at least
             7 points on each axis.
+        par: Use up to four Rayon workers for numeric LU factorization. Defaults to True.
 
     Returns:
-        solver: factorized solver for Grad-Shafranov differential operator
+        solver: Factorized solver, called as `solver(rhs)`. Each solve runs sequentially.
     """
     rgrid, zgrid = grids
     factorization = _FluxSolver(
-        np.ascontiguousarray(rgrid, dtype=np.float64), np.ascontiguousarray(zgrid, dtype=np.float64)
+        np.ascontiguousarray(rgrid, dtype=np.float64), np.ascontiguousarray(zgrid, dtype=np.float64), par=par
     )
     size = rgrid.size * zgrid.size
 
@@ -156,6 +157,8 @@ def solve_flux_axisymmetric(
     meshes: tuple[NDArray, NDArray],
     current_density: NDArray,
     solver: Callable[[NDArray], NDArray] | None = None,
+    *,
+    par: bool = True,
 ) -> NDArray:
     """
     Calculate the flux field associated with a given toroidal current density distribution,
@@ -172,18 +175,19 @@ def solve_flux_axisymmetric(
         current_density: [A/m^2], shape (nr, nz), toroidal current density on finite-difference mesh
             with zero values on the finite-difference boundary
         solver: Optionally, provide a pre-initialized linear solver. See `cfsem.flux_solver`.
+        par: Parallelize factorization when no solver is supplied. Defaults to True.
 
     Returns:
         poloidal flux field, [Wb] with shape (nr, nz)
     """
     _validate_flux_mesh_inputs(grids, meshes, current_density)
-    solver = solver or flux_solver(grids)
     rhs = _flux_rhs(
         np.ascontiguousarray(grids[0], dtype=np.float64),
         np.ascontiguousarray(grids[1], dtype=np.float64),
         np.ascontiguousarray(current_density, dtype=np.float64).ravel(),
     )
-    return solver(rhs).reshape(meshes[0].shape)
+    psi = flux_solver(grids, par=par)(rhs) if solver is None else solver(rhs)
+    return psi.reshape(meshes[0].shape)
 
 
 def sum_flux_tables(current_density: NDArray, cell_area: float, tables: NDArray) -> NDArray:

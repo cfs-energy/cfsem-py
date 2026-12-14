@@ -3262,10 +3262,21 @@ struct PyFluxSolver {
 #[pymethods]
 impl PyFluxSolver {
     #[new]
-    fn new(py: Python<'_>, rs: PyReadonlyArray1<f64>, zs: PyReadonlyArray1<f64>) -> PyResult<Self> {
+    #[pyo3(signature = (rs, zs, *, par=true))]
+    fn new(
+        py: Python<'_>,
+        rs: PyReadonlyArray1<f64>,
+        zs: PyReadonlyArray1<f64>,
+        par: bool,
+    ) -> PyResult<Self> {
         let grids = (rs.as_slice()?, zs.as_slice()?);
+        let par = if par {
+            faer::Par::rayon(0)
+        } else {
+            faer::Par::Seq
+        };
         let inner = py
-            .detach(|| physics::flux_solver::FluxSolver::new(grids))
+            .detach(|| physics::flux_solver::FluxSolver::new_with_parallelism(grids, par))
             .map_err(exceptions::PyValueError::new_err)?;
         let memory = faer::dyn_stack::MemBuffer::new(inner.solve_scratch(1));
         Ok(Self {
@@ -3274,7 +3285,7 @@ impl PyFluxSolver {
         })
     }
 
-    /// Solve flattened column-major right-hand sides with cached factors and workspace.
+    /// Solve flattened column-major right-hand sides sequentially with cached factors and workspace.
     fn solve(
         &self,
         py: Python<'_>,

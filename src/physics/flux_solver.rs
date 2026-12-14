@@ -9,6 +9,7 @@ use faer::sparse::linalg::lu::{LuRef, NumericLu, SymbolicLu, factorize_symbolic_
 use faer::sparse::{SparseColMat, Triplet};
 use faer::{Conj, MatMut, Par};
 use interpn::multicubic::rectilinear::MulticubicRectilinear;
+use ndarray::{ArrayView2, ArrayViewMut2, Axis, Slice};
 use rayon::prelude::*;
 
 use super::circular_filament::vector_potential_circular_filament_scalar;
@@ -28,11 +29,19 @@ pub struct FluxSolver {
 
 impl FluxSolver {
     /// Factor the operator on regular `(r, z)` grids in m, with at least 7 points per axis.
+    /// Uses at most four workers from the current Rayon thread pool.
     ///
     /// # Errors
     /// * Grids are not finite, increasing, regular, or at positive radius.
     /// * Sparse assembly or factorization fails.
     pub fn new(grids: (&[f64], &[f64])) -> Result<Self, String> {
+        Self::new_with_parallelism(grids, Par::rayon(0))
+    }
+
+    /// Factor as in [`Self::new`], with explicit faer parallelism capped at four workers.
+    pub fn new_with_parallelism(grids: (&[f64], &[f64]), par: Par) -> Result<Self, String> {
+        // Cap at four workers based on benchmarks of typical Grad–Shafranov flux-solve sizes.
+        let par = if par.degree() > 4 { Par::rayon(4) } else { par };
         regular_grid(grids)?;
         let n = mesh_len(grids)?;
         let (vals, rows, cols) = gs_operator_order4(grids.0, grids.1);
@@ -47,14 +56,13 @@ impl FluxSolver {
         let symbolic = factorize_symbolic_lu(matrix.symbolic(), Default::default())
             .map_err(|err| format!("Failed to analyze flux operator: {err:?}"))?;
         let mut numeric = NumericLu::new();
-        let mut memory = MemBuffer::new(
-            symbolic.factorize_numeric_lu_scratch::<f64>(Par::Seq, Default::default()),
-        );
+        let mut memory =
+            MemBuffer::new(symbolic.factorize_numeric_lu_scratch::<f64>(par, Default::default()));
         symbolic
             .factorize_numeric_lu(
                 &mut numeric,
                 matrix.as_ref(),
-                Par::Seq,
+                par,
                 MemStack::new(&mut memory),
                 Default::default(),
             )
@@ -72,7 +80,7 @@ impl FluxSolver {
         self.symbolic.solve_in_place_scratch::<f64>(nrhs, Par::Seq)
     }
 
-    /// Solve `Delta* psi = rhs` in place without allocation.
+    /// Solve `Delta* psi = rhs` sequentially in place without allocation.
     ///
     /// * `rhs`: contiguous column-major `(nr*nz, nrhs)` storage; overwritten with flux in Wb.
     /// * `nrhs`: number of right-hand sides, one flattened mesh per column.
@@ -93,7 +101,7 @@ impl FluxSolver {
         if !scratch.can_hold(self.solve_scratch(nrhs)) {
             return Err("Flux solve workspace is too small");
         }
-        // These numeric and symbolic factors are constructed together in `new`.
+        // These numeric and symbolic factors are constructed together.
         LuRef::new_unchecked(&self.symbolic, &self.numeric).solve_in_place_with_conj(
             Conj::No,
             MatMut::from_column_major_slice_mut(rhs, self.size(), nrhs),
@@ -291,30 +299,6 @@ fn sum_table_chunk(
     }
 }
 
-fn derivative(
-    values: &[f64],
-    index: usize,
-    coordinate: usize,
-    count: usize,
-    stride: usize,
-    step: f64,
-) -> f64 {
-    let (stencil, direction): (&[(isize, f64)], isize) = if coordinate < 2 {
-        (&DDX_FWD, 1)
-    } else if coordinate >= count - 2 {
-        (&DDX_FWD, -1)
-    } else {
-        (&DDX_CENTRAL, 1)
-    };
-    stencil
-        .iter()
-        .map(|(offset, weight)| {
-            let sample = (index as isize + direction * offset * stride as isize) as usize;
-            direction as f64 * weight * values[sample] / step
-        })
-        .sum()
-}
-
 /// Fourth-order gradient on a regular rectangular mesh, without allocation.
 ///
 /// * `values`: flattened `(nx, ny)` mesh.
@@ -338,9 +322,25 @@ pub fn gradient_order4(
     let dy = grids.1[1] - grids.1[0];
     check_regular_spacing(grids.0, dx)?;
     check_regular_spacing(grids.1, dy)?;
-    for index in 0..n {
-        out.0[index] = derivative(values, index, index / ny, nx, ny, dx);
-        out.1[index] = derivative(values, index, index % ny, ny, 1, dy);
+    let values = ArrayView2::from_shape((nx, ny), values).unwrap();
+    for (axis, (step, output)) in [(dx, out.0), (dy, out.1)].into_iter().enumerate() {
+        let axis = Axis(axis);
+        let count = values.len_of(axis) as isize;
+        let mut output = ArrayViewMut2::from_shape((nx, ny), output).unwrap();
+        output.fill(0.0);
+        // Forward, central, and backward stencils cover disjoint regions of each axis.
+        for (start, end, direction, stencil) in [
+            (0, 2, 1, &DDX_FWD[..]),
+            (2, count - 2, 1, &DDX_CENTRAL[..]),
+            (count - 2, count, -1, &DDX_FWD[..]),
+        ] {
+            let mut region = output.slice_axis_mut(axis, Slice::from(start..end));
+            for &(offset, weight) in stencil {
+                let shift = direction * offset;
+                let source = values.slice_axis(axis, Slice::from(start + shift..end + shift));
+                region.scaled_add(direction as f64 * weight / step, &source);
+            }
+        }
     }
     Ok(())
 }
@@ -362,10 +362,11 @@ pub fn calc_flux_density_from_flux(
         return Err("rmesh must be strictly positive");
     }
     gradient_order4(psi, grids, (&mut *out.1, &mut *out.0))?;
-    for (index, (br, bz)) in out.0.iter_mut().zip(out.1).enumerate() {
-        let scale = 1.0 / (TAU * grids.0[index / grids.1.len()]);
-        *br *= -scale;
-        *bz *= scale;
+    for (field, sign) in [(out.0, -1.0), (out.1, 1.0)] {
+        let mut field = ArrayViewMut2::from_shape((grids.0.len(), grids.1.len()), field).unwrap();
+        for (mut row, r) in field.rows_mut().into_iter().zip(grids.0) {
+            row *= sign / (TAU * r);
+        }
     }
     Ok(())
 }
@@ -478,20 +479,24 @@ mod tests {
         let z: Vec<_> = (0..8).rev().map(|j| -0.3 + j as f64 * 0.1).collect();
         let values: Vec<_> = r
             .iter()
-            .flat_map(|r| z.iter().map(move |z| r.powi(4) + z.powi(3)))
+            .flat_map(|r| z.iter().map(move |z| r.powi(4) * z.powi(3) + r * z.powi(2)))
             .collect();
         let (mut dx, mut dy) = (vec![f64::NAN; values.len()], vec![f64::NAN; values.len()]);
         gradient_order4(&values, (&r, &z), (&mut dx, &mut dy)).unwrap();
+        // Mixed powers check that each axis uses the correct rows and columns.
         for k in 0..values.len() {
-            assert!((dx[k] - 4.0 * r[k / z.len()].powi(3)).abs() < 1e-12);
-            assert!((dy[k] - 3.0 * z[k % z.len()].powi(2)).abs() < 1e-12);
+            let (r, z) = (r[k / z.len()], z[k % z.len()]);
+            assert!((dx[k] - (4.0 * r.powi(3) * z.powi(3) + z.powi(2))).abs() < 1e-12);
+            assert!((dy[k] - (3.0 * r.powi(4) * z.powi(2) + 2.0 * r * z)).abs() < 1e-12);
         }
         // Reuse derivative buffers for Br and Bz from the same analytic flux.
         calc_flux_density_from_flux(&values, (&r, &z), (&mut dx, &mut dy)).unwrap();
         for k in 0..values.len() {
-            let radius = r[k / z.len()];
-            assert!((dx[k] + 3.0 * z[k % z.len()].powi(2) / (TAU * radius)).abs() < 1e-12);
-            assert!((dy[k] - 4.0 * radius.powi(2) / TAU).abs() < 1e-12);
+            let (r, z) = (r[k / z.len()], z[k % z.len()]);
+            assert!(
+                (dx[k] + (3.0 * r.powi(4) * z.powi(2) + 2.0 * r * z) / (TAU * r)).abs() < 1e-12
+            );
+            assert!((dy[k] - (4.0 * r.powi(3) * z.powi(3) + z.powi(2)) / (TAU * r)).abs() < 1e-12);
         }
     }
 

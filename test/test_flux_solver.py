@@ -225,18 +225,21 @@ def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
     from scipy.sparse import csc_matrix
     from scipy.sparse.linalg import factorized
 
-    rgrid, zgrid = np.linspace(0.6, 1.4, 9), np.linspace(-0.4, 0.4, 11)
+    rgrid, zgrid = np.linspace(0.6, 1.4, 33), np.linspace(-0.4, 0.4, 41)
     meshes = np.meshgrid(rgrid, zgrid, indexing="ij")
     size = meshes[0].size
     vals, rows, cols = cfsem.gs_operator_order4(rgrid, zgrid)
     reference = factorized(csc_matrix((vals, (rows, cols)), shape=(size, size)))
     solve = cfsem.flux_solver((rgrid, zgrid))
 
-    # Reuse one factorization for vectors and strided matrices, without modifying the RHS.
+    # Both factorization modes preserve strided RHS inputs across repeated serial solves.
     rhs = np.sin(np.arange(size * 6).reshape(size, 6))[:, ::2]
     before = rhs.copy()
-    for values in (rhs, rhs[:, 0], -2.0 * rhs):
-        np.testing.assert_allclose(solve(values), reference(values), rtol=1e-10, atol=1e-11)
+    np.testing.assert_allclose(solve(rhs), reference(rhs), rtol=1e-10, atol=1e-11)
+    for factor_par in (False, True):
+        solve = cfsem.flux_solver((rgrid, zgrid), par=factor_par)
+        for values in (rhs, rhs[:, 0], -2.0 * rhs):
+            np.testing.assert_allclose(solve(values), reference(values), rtol=1e-10, atol=1e-11)
     np.testing.assert_array_equal(rhs, before)
     with raises(ValueError, match="RHS shape"):
         solve(rhs[:-1])
@@ -258,10 +261,17 @@ def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
 
     density = np.zeros_like(meshes[0])
     density[3:6, 4:7] = -2.5e6
-    actual = cfsem.solve_flux_axisymmetric((rgrid, zgrid), meshes, density, custom_solver)
+    actual = cfsem.solve_flux_axisymmetric((rgrid, zgrid), meshes, density, custom_solver, par=False)
     expected = cfsem.solve_flux_axisymmetric((rgrid, zgrid), meshes, density, solve)
     assert len(received) == 1 and received[0].shape == (size,)
     np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-11)
+    for par in (False, True):
+        np.testing.assert_allclose(
+            cfsem.solve_flux_axisymmetric((rgrid, zgrid), meshes, density, par=par),
+            expected,
+            rtol=1e-10,
+            atol=1e-11,
+        )
 
 
 def test_complex_strided_gradient_and_flux_recovery():

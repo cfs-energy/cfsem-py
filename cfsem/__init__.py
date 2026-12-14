@@ -52,6 +52,7 @@ from cfsem.bindings import (
     SolveResult,
 )
 from cfsem.flux_solver import (
+    _flat,
     calc_flux_density_from_flux,
     flux_solver,
     gradient_order4,
@@ -711,17 +712,14 @@ def self_inductance_distributed_axisymmetric_conductor(
         (Lt, Li, Le) Total, internal, and external self-inductance components
     """
 
-    def flat(values: NDArray) -> NDArray:
-        return np.ascontiguousarray(values, dtype=np.float64).ravel()
-
     return _self_inductance_distributed_axisymmetric_conductor(
         current,
-        (flat(grid[0]), flat(grid[1])),
-        (flat(mesh[0]), flat(mesh[1])),
-        (flat(b_part[0]), flat(b_part[1])),
-        flat(psi_part),
-        flat(mask),
-        (flat(edge_path[0]), flat(edge_path[1])),
+        (_flat(grid[0]), _flat(grid[1])),
+        (_flat(mesh[0]), _flat(mesh[1])),
+        (_flat(b_part[0]), _flat(b_part[1])),
+        _flat(psi_part),
+        _flat(mask),
+        (_flat(edge_path[0]), _flat(edge_path[1])),
     )
 
 

@@ -112,12 +112,8 @@ impl FluxSolver {
     }
 }
 
-fn mesh_len(grids: (&[f64], &[f64])) -> Result<usize, &'static str> {
-    grids
-        .0
-        .len()
-        .checked_mul(grids.1.len())
-        .ok_or("Mesh size overflow")
+fn mesh_len((r, z): (&[f64], &[f64])) -> Result<usize, &'static str> {
+    r.len().checked_mul(z.len()).ok_or("Mesh size overflow")
 }
 
 fn check_regular_spacing(grid: &[f64], step: f64) -> Result<(), &'static str> {
@@ -191,11 +187,8 @@ fn flux_rhs_value(
     if i > 0 && i + 1 < r.len() && j > 0 && j + 1 < z.len() {
         return -TAU * MU_0 * r[i] * current_density[index];
     }
-    let mut potential = 0.0;
-    for &filament in source_filaments {
-        potential += vector_potential_circular_filament_scalar(filament, (r[i], z[j]));
-    }
-    TAU * r[i] * potential
+    let potential = |&source| vector_potential_circular_filament_scalar(source, (r[i], z[j]));
+    TAU * r[i] * source_filaments.iter().map(potential).sum::<f64>()
 }
 
 /// Build `-2 pi mu0 r Jtor` with circular-filament flux on the boundary, without allocation.
@@ -251,11 +244,9 @@ pub fn sum_flux_tables(
     tables: &[f64],
     out: &mut [f64],
 ) -> Result<(), &'static str> {
-    let n = current_density
-        .len()
-        .checked_mul(out.len())
-        .ok_or("Table size overflow")?;
-    check_length!(n, tables);
+    if current_density.len().checked_mul(out.len()) != Some(tables.len()) {
+        return Err("Table length must match source and target counts");
+    }
     sum_table_chunk(current_density, cell_area, tables, out.len(), 0, out);
     Ok(())
 }
@@ -268,11 +259,9 @@ pub fn sum_flux_tables_par(
     out: &mut [f64],
 ) -> Result<(), &'static str> {
     let nout = out.len();
-    let n = current_density
-        .len()
-        .checked_mul(nout)
-        .ok_or("Table size overflow")?;
-    check_length!(n, tables);
+    if current_density.len().checked_mul(nout) != Some(tables.len()) {
+        return Err("Table length must match source and target counts");
+    }
     let chunk = chunksize(nout);
     out.par_chunks_mut(chunk).enumerate().for_each(|(i, out)| {
         sum_table_chunk(current_density, cell_area, tables, nout, i * chunk, out);
@@ -428,75 +417,83 @@ pub fn self_inductance_distributed_axisymmetric_conductor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndarray::Array;
 
     #[test]
-    fn reusable_lu_solves_multiple_rhs_without_replacing_workspace() {
-        let r: Vec<_> = (0..7).map(|i| 0.5 + i as f64 * 0.1).collect();
-        let z: Vec<_> = (0..9).map(|j| -0.4 + j as f64 * 0.1).collect();
-        let n = r.len() * z.len();
-        let solver = FluxSolver::new((&r, &z)).unwrap();
+    fn flux_rhs_and_reusable_lu() {
+        let r = Array::linspace(0.5, 1.1, 7);
+        let z = Array::linspace(-0.4, 0.4, 9);
+        let grids = (r.as_slice().unwrap(), z.as_slice().unwrap());
+        let solver = FluxSolver::new(grids).unwrap();
         let mut memory = MemBuffer::new(solver.solve_scratch(2));
-        let mut rhs = vec![0.0; 2 * n];
+        let expected = Array::from_shape_fn((2, r.len(), z.len()), |(col, i, j)| {
+            (col + 1) as f64 * (r[i].powi(4) + z[j].powi(3))
+        });
         // Delta*(r^4 + z^3) = 8r^2 + 6z. Boundary rows impose the flux itself.
+        let forcing = Array::from_shape_fn(expected.raw_dim(), |(col, i, j)| {
+            if i == 0 || i == r.len() - 1 || j == 0 || j == z.len() - 1 {
+                expected[[col, i, j]]
+            } else {
+                (col + 1) as f64 * (8.0 * r[i].powi(2) + 6.0 * z[j])
+            }
+        });
+        let mut rhs = forcing.clone();
+        // Reuse both output and scratch storage for two RHS columns and both current signs.
         for scale in [1.0, -3.0] {
-            for col in 0..2 {
-                let scale = scale * (col + 1) as f64;
-                for i in 0..r.len() {
-                    for j in 0..z.len() {
-                        rhs[col * n + i * z.len() + j] = scale
-                            * if i == 0 || i == r.len() - 1 || j == 0 || j == z.len() - 1 {
-                                r[i].powi(4) + z[j].powi(3)
-                            } else {
-                                8.0 * r[i].powi(2) + 6.0 * z[j]
-                            };
-                    }
-                }
-            }
+            rhs.assign(&(&forcing * scale));
             solver
-                .solve_in_place(&mut rhs, 2, MemStack::new(&mut memory))
+                .solve_in_place(rhs.as_slice_mut().unwrap(), 2, MemStack::new(&mut memory))
                 .unwrap();
-            for col in 0..2 {
-                for i in 0..r.len() {
-                    for j in 0..z.len() {
-                        let expected = scale * (col + 1) as f64 * (r[i].powi(4) + z[j].powi(3));
-                        assert!((rhs[col * n + i * z.len() + j] - expected).abs() < 1e-11);
-                    }
-                }
-            }
+            let error = &rhs - &expected * scale;
+            assert!(error.iter().all(|err| err.abs() < 1e-11));
         }
         let mut empty = MemBuffer::new(StackReq::empty());
-        assert!(
-            solver
-                .solve_in_place(&mut rhs, 2, MemStack::new(&mut empty))
-                .is_err()
-        );
+        let rhs = rhs.as_slice_mut().unwrap();
+        let result = solver.solve_in_place(rhs, 2, MemStack::new(&mut empty));
+        assert!(result.is_err());
+
+        // Serial and parallel RHS assembly agree for a signed source and for zero current.
+        let mut density = Array::zeros((r.len(), z.len()));
+        density[[3, 4]] = -2.0;
+        let density = density.as_slice_mut().unwrap();
+        let mut sources = [(0.0, 0.0, 0.0); 1];
+        let (mut serial, mut parallel) = (vec![0.0; density.len()], vec![0.0; density.len()]);
+        assert!(flux_rhs(grids, density, &mut [], &mut serial).is_err());
+        flux_rhs(grids, density, &mut sources, &mut serial).unwrap();
+        flux_rhs_par(grids, density, &mut sources, &mut parallel).unwrap();
+        assert_eq!(serial, parallel);
+        assert!((serial[3 * z.len() + 4] - 2.0 * TAU * MU_0 * r[3]).abs() < 1e-20);
+        assert!(serial[0] < 0.0);
+        density.fill(0.0);
+        // Workspace is required only for nonzero sources.
+        flux_rhs(grids, density, &mut [], &mut serial).unwrap();
+        assert!(serial.iter().all(|x| *x == 0.0));
+        density[0] = 1.0;
+        assert!(flux_rhs(grids, density, &mut sources, &mut serial).is_err());
     }
 
     #[test]
     fn fourth_order_derivatives_include_boundary_stencils_and_overwrite_outputs() {
-        let r: Vec<_> = (0..6).map(|i| 0.5 + i as f64 * 0.1).collect();
+        let r = Array::linspace(0.5_f64, 1.0, 6);
         // A decreasing z axis checks the stencil signs in both grid directions.
-        let z: Vec<_> = (0..8).rev().map(|j| -0.3 + j as f64 * 0.1).collect();
-        let values: Vec<_> = r
-            .iter()
-            .flat_map(|r| z.iter().map(move |z| r.powi(4) * z.powi(3) + r * z.powi(2)))
-            .collect();
+        let z = Array::linspace(0.4_f64, -0.3, 8);
+        let grids = (r.as_slice().unwrap(), z.as_slice().unwrap());
+        let values = Array::from_shape_fn((r.len(), z.len()), |(i, j)| {
+            r[i].powi(4) * z[j].powi(3) + r[i] * z[j].powi(2)
+        });
+        let values = values.as_slice().unwrap();
         let (mut dx, mut dy) = (vec![f64::NAN; values.len()], vec![f64::NAN; values.len()]);
-        gradient_order4(&values, (&r, &z), (&mut dx, &mut dy)).unwrap();
-        // Mixed powers check that each axis uses the correct rows and columns.
-        for k in 0..values.len() {
-            let (r, z) = (r[k / z.len()], z[k % z.len()]);
-            assert!((dx[k] - (4.0 * r.powi(3) * z.powi(3) + z.powi(2))).abs() < 1e-12);
-            assert!((dy[k] - (3.0 * r.powi(4) * z.powi(2) + 2.0 * r * z)).abs() < 1e-12);
-        }
+        gradient_order4(values, grids, (&mut dx, &mut dy)).unwrap();
+        let (dr, dz) = (dx.clone(), dy.clone());
         // Reuse derivative buffers for Br and Bz from the same analytic flux.
-        calc_flux_density_from_flux(&values, (&r, &z), (&mut dx, &mut dy)).unwrap();
+        calc_flux_density_from_flux(values, grids, (&mut dx, &mut dy)).unwrap();
+        // Mixed powers check both axes, including their one-sided boundary stencils.
         for k in 0..values.len() {
             let (r, z) = (r[k / z.len()], z[k % z.len()]);
-            assert!(
-                (dx[k] + (3.0 * r.powi(4) * z.powi(2) + 2.0 * r * z) / (TAU * r)).abs() < 1e-12
-            );
-            assert!((dy[k] - (4.0 * r.powi(3) * z.powi(3) + z.powi(2)) / (TAU * r)).abs() < 1e-12);
+            assert!((dr[k] - (4.0 * r.powi(3) * z.powi(3) + z.powi(2))).abs() < 1e-12);
+            assert!((dz[k] - (3.0 * r.powi(4) * z.powi(2) + 2.0 * r * z)).abs() < 1e-12);
+            assert!((dx[k] + dz[k] / (TAU * r)).abs() < 1e-12);
+            assert!((dy[k] - dr[k] / (TAU * r)).abs() < 1e-12);
         }
     }
 
@@ -512,29 +509,6 @@ mod tests {
         sum_flux_tables(&[0.0; 3], 0.25, &tables, &mut serial).unwrap();
         assert_eq!(serial, [0.0; 4]);
         assert!(sum_flux_tables(&current_density, 0.25, &tables[..11], &mut serial).is_err());
-    }
-
-    #[test]
-    fn rhs_boundaries_and_zero_current_agree_in_serial_and_parallel() {
-        let r: Vec<_> = (0..7).map(|i| 0.5 + i as f64 * 0.1).collect();
-        let z: Vec<_> = (0..8).map(|j| -0.3 + j as f64 * 0.1).collect();
-        let mut density = vec![0.0; r.len() * z.len()];
-        let source = 3 * z.len() + 4;
-        density[source] = -2.0;
-        let mut sources = [(0.0, 0.0, 0.0); 1];
-        let (mut serial, mut parallel) = (vec![0.0; density.len()], vec![0.0; density.len()]);
-        assert!(flux_rhs((&r, &z), &density, &mut [], &mut serial).is_err());
-        flux_rhs((&r, &z), &density, &mut sources, &mut serial).unwrap();
-        flux_rhs_par((&r, &z), &density, &mut sources, &mut parallel).unwrap();
-        assert_eq!(serial, parallel);
-        assert!((serial[source] - 2.0 * TAU * MU_0 * r[3]).abs() < 1e-20);
-        assert!(serial[0] < 0.0);
-        density.fill(0.0);
-        // Workspace is required only for nonzero sources.
-        flux_rhs((&r, &z), &density, &mut [], &mut serial).unwrap();
-        assert!(serial.iter().all(|x| *x == 0.0));
-        density[0] = 1.0;
-        assert!(flux_rhs((&r, &z), &density, &mut sources, &mut serial).is_err());
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import numpy as np
+from numpy.testing import assert_allclose
 from pytest import raises
 
 import cfsem
@@ -221,6 +222,7 @@ def test_flux_solver_rejects_mesh_shape_and_axis_content_mismatches():
 
 def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
     from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
 
     from scipy.sparse import csc_matrix
     from scipy.sparse.linalg import factorized
@@ -230,16 +232,14 @@ def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
     size = meshes[0].size
     vals, rows, cols = cfsem.gs_operator_order4(rgrid, zgrid)
     reference = factorized(csc_matrix((vals, (rows, cols)), shape=(size, size)))
-    solve = cfsem.flux_solver((rgrid, zgrid))
+    solvers = (cfsem.flux_solver((rgrid, zgrid)), cfsem.flux_solver((rgrid, zgrid), par=False))
 
     # Both factorization modes preserve strided RHS inputs across repeated serial solves.
     rhs = np.sin(np.arange(size * 6).reshape(size, 6))[:, ::2]
     before = rhs.copy()
-    np.testing.assert_allclose(solve(rhs), reference(rhs), rtol=1e-10, atol=1e-11)
-    for factor_par in (False, True):
-        solve = cfsem.flux_solver((rgrid, zgrid), par=factor_par)
+    for solve in solvers:
         for values in (rhs, rhs[:, 0], -2.0 * rhs):
-            np.testing.assert_allclose(solve(values), reference(values), rtol=1e-10, atol=1e-11)
+            assert_allclose(solve(values), reference(values), rtol=1e-10, atol=1e-11)
     np.testing.assert_array_equal(rhs, before)
     with raises(ValueError, match="RHS shape"):
         solve(rhs[:-1])
@@ -248,30 +248,19 @@ def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
 
     # Concurrent callers can share the factorization and its cached workspace.
     concurrent_rhs = np.tile(rhs, (1, 20))
+    expected = reference(concurrent_rhs)
     with ThreadPoolExecutor(max_workers=4) as pool:
         for result in pool.map(solve, [concurrent_rhs] * 8):
-            np.testing.assert_allclose(result, reference(concurrent_rhs), rtol=1e-10, atol=1e-11)
+            assert_allclose(result, expected, rtol=1e-10, atol=1e-11)
 
-    # A supplied Python callback still receives one flattened RHS.
-    received = []
-
-    def custom_solver(values):
-        received.append(values.copy())
-        return reference(values)
-
-    density = np.zeros_like(meshes[0])
-    density[3:6, 4:7] = -2.5e6
-    actual = cfsem.solve_flux_axisymmetric((rgrid, zgrid), meshes, density, custom_solver, par=False)
-    expected = cfsem.solve_flux_axisymmetric((rgrid, zgrid), meshes, density, solve)
-    assert len(received) == 1 and received[0].shape == (size,)
-    np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-11)
-    for par in (False, True):
-        np.testing.assert_allclose(
-            cfsem.solve_flux_axisymmetric((rgrid, zgrid), meshes, density, par=par),
-            expected,
-            rtol=1e-10,
-            atol=1e-11,
-        )
+    # SciPy is an independent reference and a callback that accepts no `par` keyword.
+    density = -2.5e6 * ((abs(meshes[0] - 1.0) < 0.1) & (abs(meshes[1]) < 0.1))
+    flux = partial(cfsem.solve_flux_axisymmetric, (rgrid, zgrid), meshes, density)
+    expected = flux(solver=reference)
+    assert_allclose(flux(solver=lambda rhs: 2 * reference(rhs)), 2 * expected, rtol=1e-10, atol=1e-11)
+    for solver in (*solvers, None):
+        for par in (False, True):
+            assert_allclose(flux(solver=solver, par=par), expected, rtol=1e-10, atol=1e-11)
 
 
 def test_complex_strided_gradient_and_flux_recovery():
@@ -306,8 +295,7 @@ def test_flux_table_sum_accepts_both_layouts_and_signed_currents():
 def test_distributed_inductance_on_nonuniform_mesh():
     r, z = np.array([0.4, 0.6, 0.9, 1.3, 1.8]), np.array([-1.0, -0.5, -0.1, 0.3, 0.9])
     rm, zm = np.meshgrid(r, z, indexing="ij")
-    mask = np.zeros_like(rm)
-    mask[1:4, 1:4] = 0.5
+    mask = np.pad(np.full((3, 3), 0.5), 1)
     edge = (np.array([0.3, 1.1, 1.1, 0.3, 0.3]), np.array([-0.3, -0.3, 0.6, 0.6, -0.3]))
     lengths = np.hypot(np.diff(edge[0]), np.diff(edge[1]))
     volume = 2 * np.pi * rm * np.r_[np.diff(r), r[-1] - r[-2]][:, None]

@@ -1,3 +1,5 @@
+use faer::Par;
+use faer::dyn_stack::{MemBuffer, MemStack};
 use numpy::Element as NumpyElement;
 use numpy::borrow::{
     PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn, PyReadwriteArray1,
@@ -3256,7 +3258,7 @@ fn gs_operator_order4(
 #[pyclass(name = "FluxSolver", module = "cfsem.cfsem")]
 struct PyFluxSolver {
     inner: physics::flux_solver::FluxSolver,
-    workspaces: std::sync::Mutex<Vec<faer::dyn_stack::MemBuffer>>,
+    workspaces: std::sync::Mutex<Vec<MemBuffer>>,
 }
 
 #[pymethods]
@@ -3270,15 +3272,11 @@ impl PyFluxSolver {
         par: bool,
     ) -> PyResult<Self> {
         let grids = (rs.as_slice()?, zs.as_slice()?);
-        let par = if par {
-            faer::Par::rayon(0)
-        } else {
-            faer::Par::Seq
-        };
+        let par = if par { Par::rayon(0) } else { Par::Seq };
         let inner = py
             .detach(|| physics::flux_solver::FluxSolver::new_with_parallelism(grids, par))
             .map_err(exceptions::PyValueError::new_err)?;
-        let memory = faer::dyn_stack::MemBuffer::new(inner.solve_scratch(1));
+        let memory = MemBuffer::new(inner.solve_scratch(1));
         Ok(Self {
             inner,
             workspaces: std::sync::Mutex::new(vec![memory]),
@@ -3303,24 +3301,20 @@ impl PyFluxSolver {
         let mut out = rhs.to_vec();
         py.detach(|| {
             // Each concurrent solve owns its workspace. The pool lock is released before solving.
-            let mut memory = self
-                .workspaces
-                .lock()
-                .map_err(|_| "Flux solve workspace lock is poisoned")?
-                .pop()
-                .unwrap_or_else(|| faer::dyn_stack::MemBuffer::new(required));
-            if !faer::dyn_stack::MemStack::new(&mut memory).can_hold(required) {
-                memory = faer::dyn_stack::MemBuffer::new(required);
+            let pool = || {
+                self.workspaces
+                    .lock()
+                    .map_err(|_| "Flux solve workspace lock is poisoned")
+            };
+            let cached = pool()?.pop();
+            let mut memory = cached.unwrap_or_else(|| MemBuffer::new(required));
+            if !MemStack::new(&mut memory).can_hold(required) {
+                memory = MemBuffer::new(required);
             }
-            let result = self.inner.solve_in_place(
-                &mut out,
-                nrhs,
-                faer::dyn_stack::MemStack::new(&mut memory),
-            );
-            self.workspaces
-                .lock()
-                .map_err(|_| "Flux solve workspace lock is poisoned")?
-                .push(memory);
+            let result = self
+                .inner
+                .solve_in_place(&mut out, nrhs, MemStack::new(&mut memory));
+            pool()?.push(memory);
             result
         })
         .map_err(exceptions::PyValueError::new_err)?;

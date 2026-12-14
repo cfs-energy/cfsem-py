@@ -4,11 +4,11 @@ from collections.abc import Callable
 
 import numpy as np
 from numpy.typing import NDArray
-from .cfsem import FluxSolver as _FluxSolver
-from .cfsem import calc_flux_density_from_flux as _calc_flux_density_from_flux
-from .cfsem import flux_rhs as _flux_rhs
-from .cfsem import gradient_order4 as _gradient_order4
-from .cfsem import sum_flux_tables as _sum_flux_tables
+from . import cfsem as _rust
+
+
+def _flat(values: NDArray) -> NDArray:
+    return np.ascontiguousarray(values, dtype=np.float64).ravel()
 
 
 def _apply_mesh_operator(
@@ -17,11 +17,10 @@ def _apply_mesh_operator(
     """Normalize mesh storage and preserve complex values through real Rust kernels."""
     if values.ndim != 2 or xmesh.shape != values.shape or ymesh.shape != values.shape:
         raise ValueError("values and coordinate meshes must have the same 2D shape")
-    xs = np.ascontiguousarray(xmesh[:, :1], dtype=np.float64).ravel()
-    ys = np.ascontiguousarray(ymesh[:1, :], dtype=np.float64).ravel()
-    real = operator(np.ascontiguousarray(values.real, dtype=np.float64).ravel(), xs, ys)
+    xs, ys = _flat(xmesh[:, :1]), _flat(ymesh[:1, :])
+    real = operator(_flat(values.real), xs, ys)
     if np.iscomplexobj(values):
-        imag = operator(np.ascontiguousarray(values.imag, dtype=np.float64).ravel(), xs, ys)
+        imag = operator(_flat(values.imag), xs, ys)
         real = (real[0] + 1j * imag[0], real[1] + 1j * imag[1])
     return real[0].reshape(values.shape), real[1].reshape(values.shape)
 
@@ -52,7 +51,7 @@ def gradient_order4(z: NDArray, xmesh: NDArray, ymesh: NDArray) -> tuple[NDArray
     Returns:
         (dzdx, dzdy) [<xunits>/m] 2D arrays of gradient components
     """
-    return _apply_mesh_operator(_gradient_order4, z, xmesh, ymesh)
+    return _apply_mesh_operator(_rust.gradient_order4, z, xmesh, ymesh)
 
 
 def calc_flux_density_from_flux(psi: NDArray, rmesh: NDArray, zmesh: NDArray) -> tuple[NDArray, NDArray]:
@@ -81,7 +80,7 @@ def calc_flux_density_from_flux(psi: NDArray, rmesh: NDArray, zmesh: NDArray) ->
         (br, bz) [T] 2D arrays of poloidal flux density
     """
     assert not np.any(rmesh <= 0.0), "rmesh must be strictly positive"
-    return _apply_mesh_operator(_calc_flux_density_from_flux, psi, rmesh, zmesh)
+    return _apply_mesh_operator(_rust.calc_flux_density_from_flux, psi, rmesh, zmesh)
 
 
 def flux_solver(grids: tuple[NDArray, NDArray], *, par: bool = True) -> Callable[[NDArray], NDArray]:
@@ -101,10 +100,8 @@ def flux_solver(grids: tuple[NDArray, NDArray], *, par: bool = True) -> Callable
     Returns:
         solver: Factorized solver, called as `solver(rhs)`. Each solve runs sequentially.
     """
-    rgrid, zgrid = grids
-    factorization = _FluxSolver(
-        np.ascontiguousarray(rgrid, dtype=np.float64), np.ascontiguousarray(zgrid, dtype=np.float64), par=par
-    )
+    rgrid, zgrid = (np.ascontiguousarray(axis, dtype=np.float64) for axis in grids)
+    factorization = _rust.FluxSolver(rgrid, zgrid, par=par)
     size = rgrid.size * zgrid.size
 
     def solve(rhs: NDArray) -> NDArray:
@@ -114,7 +111,7 @@ def flux_solver(grids: tuple[NDArray, NDArray], *, par: bool = True) -> Callable
         if not np.can_cast(rhs.dtype, np.float64):
             raise TypeError("RHS values must be safely convertible to float64")
         nrhs = rhs.shape[1] if rhs.ndim == 2 else 1
-        result = factorization.solve(np.ascontiguousarray(rhs.T, dtype=np.float64).ravel(), nrhs)
+        result = factorization.solve(_flat(rhs.T), nrhs)
         return result.reshape(rhs.T.shape).T
 
     return solve
@@ -130,18 +127,10 @@ def _validate_flux_mesh_inputs(
     rgrid, zgrid = grids
     rmesh, zmesh = meshes
     expected_shape = (rgrid.size, zgrid.size)
-    transposed_shape = (zgrid.size, rgrid.size)
-
-    if (
-        rmesh.shape != expected_shape
-        or zmesh.shape != expected_shape
-        or current_density.shape != expected_shape
-    ):
-        assert not (
-            rgrid.size != zgrid.size
-            and rmesh.shape == transposed_shape
-            and zmesh.shape == transposed_shape
-            and current_density.shape == transposed_shape
+    shapes = (rmesh.shape, zmesh.shape, current_density.shape)
+    if shapes != (expected_shape,) * 3:
+        assert (
+            shapes != (expected_shape[::-1],) * 3
         ), "meshes and current_density appear transposed; use np.meshgrid(..., indexing='ij')"
         raise AssertionError(f"meshes and current_density must all have shape {expected_shape}")
 
@@ -181,11 +170,8 @@ def solve_flux_axisymmetric(
         poloidal flux field, [Wb] with shape (nr, nz)
     """
     _validate_flux_mesh_inputs(grids, meshes, current_density)
-    rhs = _flux_rhs(
-        np.ascontiguousarray(grids[0], dtype=np.float64),
-        np.ascontiguousarray(grids[1], dtype=np.float64),
-        np.ascontiguousarray(current_density, dtype=np.float64).ravel(),
-    )
+    rgrid, zgrid = (np.ascontiguousarray(axis, dtype=np.float64) for axis in grids)
+    rhs = _rust.flux_rhs(rgrid, zgrid, _flat(current_density))
     psi = flux_solver(grids, par=par)(rhs) if solver is None else solver(rhs)
     return psi.reshape(meshes[0].shape)
 
@@ -209,11 +195,9 @@ def sum_flux_tables(current_density: NDArray, cell_area: float, tables: NDArray)
         (current_density.size, *current_density.shape),
     ):
         raise ValueError("tables must have shape (nr, nz, nr, nz) or (nr*nz, nr, nz)")
-    return _sum_flux_tables(
-        np.ascontiguousarray(current_density, dtype=np.float64).ravel(),
-        cell_area,
-        np.ascontiguousarray(tables, dtype=np.float64).ravel(),
-    ).reshape(current_density.shape)
+    return _rust.sum_flux_tables(_flat(current_density), cell_area, _flat(tables)).reshape(
+        current_density.shape
+    )
 
 
 __all__ = [

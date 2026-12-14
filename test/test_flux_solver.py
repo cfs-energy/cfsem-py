@@ -142,7 +142,7 @@ def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
     reference = factorized(csc_matrix((vals, (rows, cols)), shape=(size, size)))
     solvers = (cfsem.flux_solver((rgrid, zgrid)), cfsem.flux_solver((rgrid, zgrid), par=False))
 
-    # Both factorization modes preserve strided RHS inputs across repeated serial solves.
+    # Both factorization modes preserve strided RHS inputs across repeated solves.
     rhs = np.sin(np.arange(size * 6).reshape(size, 6))[:, ::2]
     before = rhs.copy()
     for solve in solvers:
@@ -154,7 +154,7 @@ def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
     with raises(TypeError):
         solve(rhs.astype(complex))
 
-    # Concurrent calls on the same factors must match serial solves exactly.
+    # Concurrent calls on the same factors must match individual calls exactly.
     systems = [scale * rhs for scale in range(1, 9)]
     with ThreadPoolExecutor(max_workers=4) as pool:
         for values, result in zip(systems, pool.map(solve, systems), strict=True):

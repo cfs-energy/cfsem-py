@@ -5,7 +5,7 @@
 * Rust
     * Clean up and simplify pyo3 bindings
     * Add a reusable faer sparse LU flux solver, fourth-order field recovery, and distributed-conductor inductance with interpn interpolation.
-    * Accept contiguous slices and caller-provided output buffers and solve workspace.
+    * Accept contiguous slices and caller-provided output buffers. Each solve reuses the LU factors and allocates its own workspace.
 * Python
     * The flux, field-recovery, and distributed-conductor inductance bindings accept real NumPy arrays directly.
       Complex inputs raise `TypeError` in these functions and in `gradient_order4`.

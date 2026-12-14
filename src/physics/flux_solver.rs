@@ -8,10 +8,10 @@
 
 use core::f64::consts::TAU;
 
-use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
-use faer::sparse::linalg::lu::{LuRef, NumericLu, SymbolicLu, factorize_symbolic_lu};
+use faer::linalg::solvers::{ShapeCore, Solve};
+use faer::sparse::linalg::solvers::Lu;
 use faer::sparse::{SparseColMat, Triplet};
-use faer::{Conj, MatMut, Par};
+use faer::{MatMut, Par};
 use interpn::multicubic::rectilinear::MulticubicRectilinear;
 use ndarray::{ArrayView2, ArrayViewMut2, Axis, Slice};
 use rayon::prelude::*;
@@ -27,10 +27,7 @@ type FluxResult = Result<(), &'static str>;
 
 /// Reusable Grad–Shafranov factors for regular, increasing (r, z) axes in m with r > 0.
 #[cfg_attr(feature = "python", pyo3::pyclass(frozen, module = "cfsem.cfsem"))]
-pub struct FluxSolver {
-    symbolic: SymbolicLu<usize>,
-    numeric: NumericLu<usize, f64>,
-}
+pub struct FluxSolver(Lu<usize, f64>);
 
 impl FluxSolver {
     /// Factor the fourth-order operator with up to four Rayon workers.
@@ -53,45 +50,28 @@ impl FluxSolver {
         };
         let entries = rows.into_iter().zip(cols).zip(vals);
         let triplets: Vec<_> = entries.map(|((i, j), v)| Triplet::new(i, j, v)).collect();
-        // Benchmarks on typical Grad–Shafranov grids favor at most four workers.
-        let par = if par.degree() > 4 { Par::rayon(4) } else { par };
         let a = SparseColMat::try_new_from_triplets(n, n, &triplets).map_err(|e| e.to_string())?;
-        let symbolic =
-            factorize_symbolic_lu(a.symbolic(), Default::default()).map_err(|e| e.to_string())?;
-        let mut numeric = NumericLu::new();
-        let params = Default::default();
-        let mut memory = MemBuffer::new(symbolic.factorize_numeric_lu_scratch::<f64>(par, params));
-        let stack = MemStack::new(&mut memory);
-        symbolic
-            .factorize_numeric_lu(&mut numeric, a.as_ref(), par, stack, params)
+        // Benchmarks on typical Grad–Shafranov grids favor at most four workers.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(par.degree().min(4))
+            .build()
             .map_err(|e| e.to_string())?;
-        Ok(Self { symbolic, numeric })
+        pool.install(|| a.sp_lu().map(Self).map_err(|e| e.to_string()))
     }
 
     /// Number of rows in the matrix.
     pub fn size(&self) -> usize {
-        self.symbolic.nrows()
+        self.0.nrows()
     }
 
-    /// Workspace for `nrhs` columns. Allocate once and reuse it across solves.
-    pub fn solve_scratch(&self, nrhs: usize) -> StackReq {
-        self.symbolic.solve_in_place_scratch::<f64>(nrhs, Par::Seq)
-    }
-
-    /// Solve `A x = rhs` in place without allocation.
-    /// - `rhs` must have shape `(size(), nrhs)` in column-major order.
-    /// - `stack` must satisfy [`Self::solve_scratch`].
-    pub fn solve_in_place(&self, rhs: &mut [f64], nrhs: usize, stack: &mut MemStack) -> FluxResult {
+    /// Solve `A x = rhs` in place with column-major input of shape `(size(), nrhs)`.
+    /// faer allocates workspace for each solve and uses its default parallelism.
+    pub fn solve_in_place(&self, rhs: &mut [f64], nrhs: usize) -> FluxResult {
         if self.size().checked_mul(nrhs) != Some(rhs.len()) {
             return Err("RHS length must match the matrix and column count");
         }
-        if !stack.can_hold(self.solve_scratch(nrhs)) {
-            return Err("LU workspace is too small");
-        }
-        // The constructor builds both factors from the same matrix.
-        let lu = LuRef::new_unchecked(&self.symbolic, &self.numeric);
         let rhs = MatMut::from_column_major_slice_mut(rhs, self.size(), nrhs);
-        lu.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, stack);
+        self.0.solve_in_place(rhs);
         Ok(())
     }
 }
@@ -278,7 +258,7 @@ mod tests {
     use ndarray::Array;
 
     #[test]
-    fn reuse_flux_buffers_and_workspace() {
+    fn reuse_flux_factors_and_buffers() {
         // Only the second-order operator fits six radial points.
         let (r, z) = (Array::linspace(0.5, 1.1, 6), Array::linspace(-0.4, 0.4, 9));
         let grids = (r.as_slice().unwrap(), z.as_slice().unwrap());
@@ -296,21 +276,16 @@ mod tests {
         flux_rhs_par(grids, density, &mut sources, parallel).unwrap();
         assert_eq!(serial, parallel);
 
-        // Reuse the two columns and the LU workspace with a different source.
-        let solve = |rhs: &mut [f64], memory: &mut MemBuffer| {
-            solver.solve_in_place(rhs, 2, MemStack::new(memory))
-        };
-        assert!(solve(&mut rhs, &mut MemBuffer::new(StackReq::empty())).is_err());
-        let mut memory = MemBuffer::new(solver.solve_scratch(2));
+        // Reuse the factors and both columns with a different source.
         let forcing = rhs.clone();
-        solve(&mut rhs, &mut memory).unwrap();
+        solver.solve_in_place(&mut rhs, 2).unwrap();
         assert_ne!(rhs, forcing);
         density.fill(0.0);
         let (serial, parallel) = rhs.split_at_mut(solver.size());
         flux_rhs(grids, density, &mut [], serial).unwrap();
         flux_rhs_par(grids, density, &mut [], parallel).unwrap();
         assert!(rhs.iter().all(|&x| x == 0.0));
-        solve(&mut rhs, &mut memory).unwrap();
+        solver.solve_in_place(&mut rhs, 2).unwrap();
         assert!(rhs.iter().all(|&x| x == 0.0));
 
         // Reuse both gradient outputs for the field of a zero flux.

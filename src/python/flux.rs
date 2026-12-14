@@ -3,7 +3,6 @@
 use super::*;
 use crate::physics::flux_solver::{self as flux, FluxSolver};
 use faer::Par;
-use faer::dyn_stack::{MemBuffer, MemStack};
 use numpy::{PyArray2, PyArrayDescrMethods, PyUntypedArrayMethods};
 use pyo3::Borrowed;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -56,11 +55,8 @@ fn invalid<T>(message: impl Into<String>) -> PyResult<T> {
 
 impl FluxSolver {
     fn solve(&self, py: Python<'_>, out: &mut [f64], nrhs: usize) -> PyResult<()> {
-        py.detach(|| {
-            let mut memory = MemBuffer::new(self.solve_scratch(nrhs));
-            self.solve_in_place(out, nrhs, MemStack::new(&mut memory))
-        })
-        .map_err(PyValueError::new_err)
+        py.detach(|| self.solve_in_place(out, nrhs))
+            .map_err(PyValueError::new_err)
     }
 }
 
@@ -94,7 +90,7 @@ fn axes<'a>([r, z]: &'a [Reals; 2]) -> PyResult<(&'a [f64], &'a [f64])> {
 ///
 /// Args:
 ///     grids: Regular, increasing (r, z) axes (m), each with at least 7 points and r > 0.
-///     par: Use up to four Rayon workers for factorization. Each solve runs sequentially.
+///     par: Factor with up to four workers if True, one if False. Solves use faer's default parallelism.
 ///
 /// Returns:
 ///     A callable that solves Delta* psi = rhs for shape (nr*nz,) or (nr*nz, k).

@@ -1195,7 +1195,7 @@ def inductance_linear_filaments_sparse(
 
 def gs_operator_order2(rs: NDArray[float64], zs: NDArray[float64]) -> SparseTriplet:
     """Build second-order Grad-Shafranov operator in triplet format.
-    Assumes regular grid spacing.
+    Each axis needs at least 3 points with uniform spacing to a relative tolerance of 1e-4.
 
     Args:
         rs: [m] r-coordinates of finite difference grid
@@ -1211,7 +1211,7 @@ def gs_operator_order2(rs: NDArray[float64], zs: NDArray[float64]) -> SparseTrip
 def gs_operator_order4(rs: NDArray[float64], zs: NDArray[float64]) -> SparseTriplet:
     """
     Build fourth-order Grad-Shafranov operator in triplet format.
-    Assumes regular grid spacing.
+    Each axis needs at least 7 points with uniform spacing to a relative tolerance of 1e-4.
 
     Args:
         rs: [m] r-coordinates of finite difference grid

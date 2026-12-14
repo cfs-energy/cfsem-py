@@ -1,19 +1,15 @@
 //! NumPy bindings for axisymmetric flux, field recovery, and inductance.
 
-use super::{add_functions, slices};
-use crate::physics::flux_solver as flux;
+use super::*;
+use crate::physics::flux_solver::{self as flux, FluxSolver};
 use faer::Par;
 use faer::dyn_stack::{MemBuffer, MemStack};
-use numpy::{
-    PyArray1, PyArray2, PyArrayDescrMethods, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn,
-    PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::{PyArray2, PyArrayDescrMethods, PyUntypedArrayMethods};
 use pyo3::Borrowed;
 use pyo3::exceptions::{PyTypeError, PyValueError};
-use pyo3::prelude::*;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<PyFluxSolver>()?;
+    m.add_class::<FluxSolver>()?;
     add_functions!(
         m,
         flux_solver,
@@ -58,6 +54,34 @@ fn invalid<T>(message: impl Into<String>) -> PyResult<T> {
     Err(PyValueError::new_err(message.into()))
 }
 
+impl FluxSolver {
+    fn solve(&self, py: Python<'_>, out: &mut [f64], nrhs: usize) -> PyResult<()> {
+        py.detach(|| {
+            let mut memory = MemBuffer::new(self.solve_scratch(nrhs));
+            self.solve_in_place(out, nrhs, MemStack::new(&mut memory))
+        })
+        .map_err(PyValueError::new_err)
+    }
+}
+
+#[pymethods]
+impl FluxSolver {
+    /// Solve a real RHS of shape (nr*nz,) or (nr*nz, k). Return flux (Wb) with the same shape.
+    fn __call__<'py>(&self, rhs: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+        let rhs = as_array(rhs, false)?;
+        let nrhs = match rhs.shape() {
+            [n] if *n == self.size() => 1,
+            [n, k] if *n == self.size() => *k,
+            _ => return invalid("RHS shape must match the matrix"),
+        };
+        // NumPy's safe cast rejects complex values and copies once into faer's column-major output.
+        let copy = rhs.call_method1("astype", ("float64", "F", "safe", false, true))?;
+        let out = copy.cast_into::<PyArrayDyn<f64>>()?;
+        self.solve(rhs.py(), out.try_readwrite()?.as_slice_mut()?, nrhs)?;
+        Ok(out)
+    }
+}
+
 fn axes<'a>([r, z]: &'a [Reals; 2]) -> PyResult<(&'a [f64], &'a [f64])> {
     let vector = |a: &Reals| matches!(a.0.shape(), [_] | [1, _] | [_, 1]);
     if !vector(r) || !vector(z) {
@@ -65,10 +89,6 @@ fn axes<'a>([r, z]: &'a [Reals; 2]) -> PyResult<(&'a [f64], &'a [f64])> {
     }
     Ok(slices!(r.0, z.0))
 }
-
-/// Reusable sparse LU factors for the fourth-order Grad–Shafranov operator.
-#[pyclass(frozen, name = "FluxSolver", module = "cfsem.cfsem")]
-struct PyFluxSolver(flux::FluxSolver);
 
 /// Factor the fourth-order Grad–Shafranov operator for repeated solves.
 ///
@@ -80,40 +100,11 @@ struct PyFluxSolver(flux::FluxSolver);
 ///     A callable that solves Delta* psi = rhs for shape (nr*nz,) or (nr*nz, k).
 ///     Set the interior RHS to -2 pi mu0 r Jtor and the boundary to the prescribed flux.
 #[pyfunction(signature = (grids, *, par=true))]
-fn flux_solver(py: Python<'_>, grids: [Reals; 2], par: bool) -> PyResult<PyFluxSolver> {
+fn flux_solver(py: Python<'_>, grids: [Reals; 2], par: bool) -> PyResult<FluxSolver> {
     let grids = axes(&grids)?;
     let par = if par { Par::rayon(0) } else { Par::Seq };
-    py.detach(|| flux::FluxSolver::new_with_parallelism(grids, par))
-        .map(PyFluxSolver)
+    py.detach(|| FluxSolver::new_with_parallelism(grids, par))
         .map_err(PyValueError::new_err)
-}
-
-impl PyFluxSolver {
-    fn solve(&self, py: Python<'_>, out: &mut [f64], nrhs: usize) -> PyResult<()> {
-        py.detach(|| {
-            let mut memory = MemBuffer::new(self.0.solve_scratch(nrhs));
-            self.0.solve_in_place(out, nrhs, MemStack::new(&mut memory))
-        })
-        .map_err(PyValueError::new_err)
-    }
-}
-
-#[pymethods]
-impl PyFluxSolver {
-    /// Solve a real RHS of shape (nr*nz,) or (nr*nz, k). Return flux (Wb) with the same shape.
-    fn __call__<'py>(&self, rhs: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-        let rhs = as_array(rhs, false)?;
-        let nrhs = match rhs.shape() {
-            [n] if *n == self.0.size() => 1,
-            [n, k] if *n == self.0.size() => *k,
-            _ => return invalid("RHS shape must match the flux operator"),
-        };
-        // NumPy's safe cast rejects complex values and copies once into faer's column-major output.
-        let copy = rhs.call_method1("astype", ("float64", "F", "safe", false, true))?;
-        let out = copy.cast_into::<PyArrayDyn<f64>>()?;
-        self.solve(rhs.py(), out.try_readwrite()?.as_slice_mut()?, nrhs)?;
-        Ok(out)
-    }
 }
 
 /// Solve the Grad–Shafranov equation with circular-filament flux on the boundary.
@@ -140,16 +131,13 @@ fn solve_flux_axisymmetric<'py>(
     let (nr, nz) = (r.len(), z.len());
     let [rm, zm] = meshes;
     if [rm.0.shape(), zm.0.shape(), current_density.0.shape()] != [[nr, nz]; 3] {
-        return invalid(format!(
-            "Meshes and current_density must all have shape ({nr}, {nz})"
-        ));
+        let msg = format!("Meshes and current_density must all have shape ({nr}, {nz})");
+        return invalid(msg);
     }
     let (rm, zm, density) = slices!(rm.0, zm.0, current_density.0);
     let close = |(&a, &b): (&f64, &f64)| (a - b).abs() <= 1e-6 * (1.0 + b.abs());
-    if density.is_empty()
-        || !rm.iter().step_by(nz).zip(r).all(close)
-        || !zm.iter().zip(z).all(close)
-    {
+    let axes_match = || rm.iter().step_by(nz).zip(r).all(close) && zm.iter().zip(z).all(close);
+    if density.is_empty() || !axes_match() {
         return invalid("Meshes must be consistent with grids and use indexing='ij'");
     }
     let mut rhs = vec![0.0; density.len()];
@@ -162,7 +150,7 @@ fn solve_flux_axisymmetric<'py>(
 
     match solver {
         None => flux_solver(py, grids, par)?.solve(py, &mut rhs, 1)?,
-        Some(f) if let Ok(lu) = f.cast::<PyFluxSolver>() => lu.get().solve(py, &mut rhs, 1)?,
+        Some(f) if let Ok(lu) = f.cast::<FluxSolver>() => lu.get().solve(py, &mut rhs, 1)?,
         Some(f) => {
             let result = f.call1((PyArray1::from_vec(py, rhs),))?;
             return result.extract::<Reals>()?.0.reshape([nr, nz]);

@@ -10,9 +10,9 @@
     * The flux, field-recovery, and distributed-conductor inductance bindings accept real NumPy arrays directly.
       Complex inputs raise `TypeError` in these functions and in `gradient_order4`.
     * Keep Python `interpn` as a test dependency; interpolation at runtime uses Rust.
-    * Rust validation now raises `ValueError` for invalid grids in `flux_solver` and `solve_flux_axisymmetric`.
-      Grid size and spacing errors in `gradient_order4` and `calc_flux_density_from_flux` use the same exception.
-      Nonzero boundary current in `solve_flux_axisymmetric` also raises `ValueError`.
+    * Both Grad–Shafranov operators require regular axes within a relative spacing tolerance of `1e-4`.
+      Short or irregular grids and nonzero boundary current raise `ValueError`.
+    * `gradient_order4` and `calc_flux_density_from_flux` raise `ValueError` for grid size and spacing errors.
 
 ## 14.1.0 2026-11-19
 

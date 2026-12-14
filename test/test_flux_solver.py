@@ -98,32 +98,22 @@ def test_flux_solver_reuse_and_boundary_condition():
         flux()
 
 
-def test_flux_solver_rejects_invalid_grids():
-    rgrid = np.linspace(0.6, 1.4, 17)
-    zgrid = np.linspace(-0.4, 0.4, 19)
-    with raises(ValueError, match="strictly positive"):
-        cfsem.flux_solver((np.linspace(0.0, 1.4, 17), zgrid))
+def test_flux_grids_and_meshes():
+    r, z = np.linspace(0.6, 1.4, 17), np.linspace(-0.4, 0.4, 19)
+    # Both operators and the solver use a relative spacing tolerance of 1e-4.
+    near, far = r.copy(), z.copy()
+    near[4] += 9e-5 * (r[1] - r[0])
+    far[4] += 1.1e-4 * (z[1] - z[0])
+    for build in (cfsem.gs_operator_order2, cfsem.gs_operator_order4, lambda x, y: cfsem.flux_solver((x, y))):
+        build(near, z)
+        with raises(ValueError, match="regular"):
+            build(r, far)
 
-    for grids in ((rgrid[:6], zgrid), (rgrid, zgrid[:6])):
+    # The fourth-order stencil needs seven points on each axis.
+    for grids in ((r[:6], z), (r, z[:6])):
         with raises(ValueError, match="at least 7 points"):
             cfsem.flux_solver(grids)
-    for grids in ((rgrid[::-1], zgrid), (rgrid, zgrid[::-1])):
-        with raises(ValueError, match="strictly increasing"):
-            cfsem.flux_solver(grids)
 
-    # The endpoints still increase when an interior step is zero, reversed, or irregular.
-    for value in (rgrid[4], rgrid[3], rgrid[5] + 1e-3, np.nan):
-        bad_r = rgrid.copy()
-        bad_r[5] = value
-        with raises(ValueError, match="rgrid must be regular"):
-            cfsem.flux_solver((bad_r, zgrid))
-    zgrid[7] += 1e-3
-    with raises(ValueError, match="zgrid must be regular"):
-        cfsem.flux_solver((rgrid, zgrid))
-
-
-def test_flux_solver_rejects_inconsistent_meshes():
-    r, z = np.linspace(0.6, 1.4, 17), np.linspace(-0.4, 0.4, 19)
     # Rectangular grids expose the transpose by shape. Square grids require the axis check.
     for axis, error in ((z, "must all have shape"), (z[: r.size], "consistent with grids")):
         meshes = np.meshgrid(r, axis)

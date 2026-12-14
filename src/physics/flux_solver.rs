@@ -17,151 +17,111 @@ use ndarray::{ArrayView2, ArrayViewMut2, Axis, Slice};
 use rayon::prelude::*;
 
 use super::circular_filament::vector_potential_circular_filament_scalar;
-use super::gradshafranov::{DDX_CENTRAL, DDX_FWD, gs_operator_order4};
+use super::gradshafranov::{self as gs, DDX_CENTRAL, DDX_FWD};
 use crate::{MU_0, macros::check_length};
 
-/// Maximum relative deviation from the reference grid spacing.
-const GRID_SPACING_TOLERANCE: f64 = 1e-6;
+type Grid<'a> = (&'a [f64], &'a [f64]);
+type FieldMut<'a> = (&'a mut [f64], &'a mut [f64]);
+type Filament = (f64, f64, f64);
+type FluxResult = Result<(), &'static str>;
 
-/// Reusable sparse LU factorization of the fourth-order Grad–Shafranov operator.
-///
-/// Construction allocates the factors. Subsequent solves reuse caller-provided RHS and workspace storage.
+/// Reusable Grad–Shafranov factors for regular, increasing (r, z) axes in m with r > 0.
+#[cfg_attr(feature = "python", pyo3::pyclass(frozen, module = "cfsem.cfsem"))]
 pub struct FluxSolver {
     symbolic: SymbolicLu<usize>,
     numeric: NumericLu<usize, f64>,
 }
 
 impl FluxSolver {
-    /// Factor the operator on regular `(r, z)` grids in m, with at least 7 points per axis.
-    /// Uses at most four workers from the current Rayon thread pool.
-    ///
-    /// # Errors
-    /// * Grids are not finite, increasing, regular, or at positive radius.
-    /// * Sparse assembly or factorization fails.
-    pub fn new(grids: (&[f64], &[f64])) -> Result<Self, String> {
+    /// Factor the fourth-order operator with up to four Rayon workers.
+    pub fn new(grids: Grid) -> Result<Self, String> {
         Self::new_with_parallelism(grids, Par::rayon(0))
     }
 
-    /// Factor as in [`Self::new`], with explicit faer parallelism capped at four workers.
-    pub fn new_with_parallelism(grids: (&[f64], &[f64]), par: Par) -> Result<Self, String> {
-        // Cap at four workers based on benchmarks of typical Grad–Shafranov flux-solve sizes.
-        let par = if par.degree() > 4 { Par::rayon(4) } else { par };
-        regular_grid(grids)?;
-        let n = mesh_len(grids)?;
-        let (vals, rows, cols) = gs_operator_order4(grids.0, grids.1);
+    /// Factor the fourth-order operator with explicit parallelism.
+    pub fn new_with_parallelism(grids: Grid, par: Par) -> Result<Self, String> {
+        Self::with_order(grids, 4, par)
+    }
+
+    /// Factor the second- or fourth-order operator. Each axis needs at least 3 or 7 points, respectively.
+    pub fn with_order((r, z): Grid, order: usize, par: Par) -> Result<Self, String> {
+        let n = mesh_len((r, z))?;
+        let (vals, rows, cols) = match order {
+            2 => gs::try_gs_operator_order2(r, z)?,
+            4 => gs::try_gs_operator_order4(r, z)?,
+            _ => return Err("Expected Grad–Shafranov order 2 or 4".into()),
+        };
         let entries = rows.into_iter().zip(cols).zip(vals);
-        let triplets: Vec<_> = entries
-            .map(|((row, col), v)| Triplet::new(row, col, v))
-            .collect();
-        let matrix = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &triplets)
-            .map_err(|err| format!("Failed to assemble flux operator: {err:?}"))?;
-        let symbolic = factorize_symbolic_lu(matrix.symbolic(), Default::default())
-            .map_err(|err| format!("Failed to analyze flux operator: {err:?}"))?;
+        let triplets: Vec<_> = entries.map(|((i, j), v)| Triplet::new(i, j, v)).collect();
+        // Benchmarks on typical Grad–Shafranov grids favor at most four workers.
+        let par = if par.degree() > 4 { Par::rayon(4) } else { par };
+        let a = SparseColMat::try_new_from_triplets(n, n, &triplets).map_err(|e| e.to_string())?;
+        let symbolic =
+            factorize_symbolic_lu(a.symbolic(), Default::default()).map_err(|e| e.to_string())?;
         let mut numeric = NumericLu::new();
         let params = Default::default();
         let mut memory = MemBuffer::new(symbolic.factorize_numeric_lu_scratch::<f64>(par, params));
         let stack = MemStack::new(&mut memory);
         symbolic
-            .factorize_numeric_lu(&mut numeric, matrix.as_ref(), par, stack, params)
-            .map_err(|err| format!("Failed to factor flux operator: {err:?}"))?;
+            .factorize_numeric_lu(&mut numeric, a.as_ref(), par, stack, params)
+            .map_err(|e| e.to_string())?;
         Ok(Self { symbolic, numeric })
     }
 
-    /// Number of mesh points, equal to the number of rows in each RHS.
+    /// Number of rows in the matrix.
     pub fn size(&self) -> usize {
         self.symbolic.nrows()
     }
 
-    /// Workspace requirement for `nrhs` right-hand sides. Allocate once and reuse across solves.
+    /// Workspace for `nrhs` columns. Allocate once and reuse it across solves.
     pub fn solve_scratch(&self, nrhs: usize) -> StackReq {
         self.symbolic.solve_in_place_scratch::<f64>(nrhs, Par::Seq)
     }
 
-    /// Solve `Delta* psi = rhs` sequentially in place without allocation.
-    ///
-    /// * `rhs`: contiguous column-major `(nr*nz, nrhs)` storage; overwritten with flux in Wb.
-    /// * `nrhs`: number of right-hand sides, one flattened mesh per column.
-    /// * `scratch`: workspace satisfying [`Self::solve_scratch`].
-    ///
-    /// # Errors
-    /// * The RHS length does not match the factorization and column count.
-    /// * The workspace is too small.
-    pub fn solve_in_place(
-        &self,
-        rhs: &mut [f64],
-        nrhs: usize,
-        scratch: &mut MemStack,
-    ) -> Result<(), &'static str> {
+    /// Solve `A x = rhs` in place without allocation.
+    /// - `rhs` must have shape `(size(), nrhs)` in column-major order.
+    /// - `stack` must satisfy [`Self::solve_scratch`].
+    pub fn solve_in_place(&self, rhs: &mut [f64], nrhs: usize, stack: &mut MemStack) -> FluxResult {
         if self.size().checked_mul(nrhs) != Some(rhs.len()) {
-            return Err("RHS length must match the flux operator and column count");
+            return Err("RHS length must match the matrix and column count");
         }
-        if !scratch.can_hold(self.solve_scratch(nrhs)) {
-            return Err("Flux solve workspace is too small");
+        if !stack.can_hold(self.solve_scratch(nrhs)) {
+            return Err("LU workspace is too small");
         }
-        // These numeric and symbolic factors are constructed together.
+        // The constructor builds both factors from the same matrix.
         let lu = LuRef::new_unchecked(&self.symbolic, &self.numeric);
         let rhs = MatMut::from_column_major_slice_mut(rhs, self.size(), nrhs);
-        lu.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, scratch);
+        lu.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, stack);
         Ok(())
     }
 }
 
-fn mesh_len((r, z): (&[f64], &[f64])) -> Result<usize, &'static str> {
+fn mesh_len((r, z): Grid) -> Result<usize, &'static str> {
     r.len().checked_mul(z.len()).ok_or("Mesh size overflow")
 }
 
-fn check_regular_spacing(grid: &[f64], step: f64) -> Result<(), &'static str> {
-    // A zero or nonfinite step also fails the relative error test.
-    let regular = |w: &[f64]| ((w[1] - w[0]) / step - 1.0).abs() < GRID_SPACING_TOLERANCE;
-    if !grid.windows(2).all(regular) {
-        return Err("This method is only implemented for a regular grid");
+fn rhs(grid: Grid, j: &[f64], work: &mut [Filament], out: &mut [f64], par: bool) -> FluxResult {
+    let (r, z) = grid;
+    let n = mesh_len(grid)?;
+    if r.len().min(z.len()) < 2 {
+        return Err("Each axis needs at least 2 points");
     }
-    Ok(())
-}
-
-fn regular_grid((r, z): (&[f64], &[f64])) -> Result<(f64, f64), &'static str> {
-    if r.len() < 7 || z.len() < 7 {
-        return Err("rgrid and zgrid must each have at least 7 points");
-    }
-    if r[0] <= 0.0 {
-        return Err("rgrid must be strictly positive");
-    }
-    let dr = (r[r.len() - 1] - r[0]) / (r.len() - 1) as f64;
-    let dz = (z[z.len() - 1] - z[0]) / (z.len() - 1) as f64;
-    if dr <= 0.0 || dz <= 0.0 {
-        return Err("rgrid and zgrid must be strictly increasing");
-    }
-    check_regular_spacing(r, dr).map_err(|_| "rgrid must be regular")?;
-    check_regular_spacing(z, dz).map_err(|_| "zgrid must be regular")?;
-    Ok((dr, dz))
-}
-
-fn assemble_rhs(
-    (r, z): (&[f64], &[f64]),
-    density: &[f64],
-    workspace: &mut [(f64, f64, f64)],
-    out: &mut [f64],
-    par: bool,
-) -> Result<(), &'static str> {
-    let (dr, dz) = regular_grid((r, z))?;
-    let n = mesh_len((r, z))?;
-    check_length!(n, density, out);
+    let [dr, dz] = [r, z].map(|a| (a[a.len() - 1] - a[0]) / (a.len() - 1) as f64);
+    check_length!(n, j, out);
     let nz = z.len();
     let boundary = |k: usize| k < nz || k >= n - nz || k.is_multiple_of(nz) || k % nz == nz - 1;
     let mut count = 0;
-    for (k, &j) in density.iter().enumerate() {
-        if j != 0.0 {
-            if boundary(k) {
-                return Err("current_density must be zero on the finite-difference boundary");
-            }
-            let source = workspace
-                .get_mut(count)
-                .ok_or("Source-filament workspace is too small")?;
-            *source = (r[k / nz], z[k % nz], dr * dz * j);
-            count += 1;
+    for (k, current) in j.iter().copied().enumerate().filter(|&(_, v)| v != 0.0) {
+        if boundary(k) {
+            return Err("current_density must be zero on the finite-difference boundary");
         }
+        let slot = work
+            .get_mut(count)
+            .ok_or("Source-filament workspace is too small")?;
+        *slot = (r[k / nz], z[k % nz], dr * dz * current);
+        count += 1;
     }
-    let sources = &workspace[..count];
+    let sources = &work[..count];
     let fill = |(k, value): (usize, &mut f64)| {
         let radius = r[k / nz];
         *value = if boundary(k) {
@@ -169,7 +129,7 @@ fn assemble_rhs(
             let potential = |&s| vector_potential_circular_filament_scalar(s, obs);
             TAU * radius * sources.iter().map(potential).sum::<f64>()
         } else {
-            -TAU * MU_0 * radius * density[k]
+            -TAU * MU_0 * radius * j[k]
         };
     };
     if par {
@@ -182,30 +142,20 @@ fn assemble_rhs(
 
 /// Build `-2 pi mu0 r Jtor` with circular-filament flux on the boundary, without allocation.
 ///
-/// * `grids`: (m) regular increasing `(r, z)` axes, each with at least 7 points and positive radius.
-/// * `current_density`: (A/m²) flattened `(nr, nz)` mesh; zero on the boundary.
-/// * `source_filaments`: reusable workspace, at least one entry per nonzero current.
+/// * `grids`: (m) regular increasing `(r, z)` axes, with positive radius.
+/// * `j`: (A/m²) flattened `(nr, nz)` mesh; zero on the boundary.
+/// * `work`: reusable workspace, at least one entry per nonzero current.
 /// * `out`: overwritten RHS, same shape; interior in Wb/m² and boundary in Wb.
 ///
 /// # Errors
-/// * Invalid grids, mismatched lengths, nonzero boundary current, or insufficient workspace.
-pub fn flux_rhs(
-    grids: (&[f64], &[f64]),
-    current_density: &[f64],
-    source_filaments: &mut [(f64, f64, f64)],
-    out: &mut [f64],
-) -> Result<(), &'static str> {
-    assemble_rhs(grids, current_density, source_filaments, out, false)
+/// * Short grids, mismatched lengths, nonzero boundary current, or insufficient workspace.
+pub fn flux_rhs(grids: Grid, j: &[f64], work: &mut [Filament], out: &mut [f64]) -> FluxResult {
+    rhs(grids, j, work, out, false)
 }
 
 /// Parallel version of [`flux_rhs`], with the same inputs and output storage.
-pub fn flux_rhs_par(
-    grids: (&[f64], &[f64]),
-    current_density: &[f64],
-    source_filaments: &mut [(f64, f64, f64)],
-    out: &mut [f64],
-) -> Result<(), &'static str> {
-    assemble_rhs(grids, current_density, source_filaments, out, true)
+pub fn flux_rhs_par(grids: Grid, j: &[f64], work: &mut [Filament], out: &mut [f64]) -> FluxResult {
+    rhs(grids, j, work, out, true)
 }
 
 /// Fourth-order gradient on a regular rectangular mesh, without allocation.
@@ -216,20 +166,15 @@ pub fn flux_rhs_par(
 ///
 /// # Errors
 /// * Grid dimensions are too short, spacing is not regular, or lengths differ.
-pub fn gradient_order4(
-    values: &[f64],
-    grids: (&[f64], &[f64]),
-    out: (&mut [f64], &mut [f64]),
-) -> Result<(), &'static str> {
+pub fn gradient_order4(values: &[f64], grids: Grid, out: FieldMut) -> FluxResult {
     let (nx, ny) = (grids.0.len(), grids.1.len());
     if nx < 6 || ny < 6 {
         return Err("gradient_order4 requires each grid dimension to have at least 6 points");
     }
+    let dx = gs::grid_step(grids.0, 1e-6)?;
+    let dy = gs::grid_step(grids.1, 1e-6)?;
     let n = mesh_len(grids)?;
     check_length!(n, values, out.0, out.1);
-    let [dx, dy] = [grids.0, grids.1].map(|axis| axis[1] - axis[0]);
-    check_regular_spacing(grids.0, dx)?;
-    check_regular_spacing(grids.1, dy)?;
     let values = ArrayView2::from_shape((nx, ny), values).unwrap();
     for (axis, (step, output)) in [(dx, out.0), (dy, out.1)].into_iter().enumerate() {
         let axis = Axis(axis);
@@ -261,11 +206,7 @@ pub fn gradient_order4(
 ///
 /// # Errors
 /// * Invalid gradient inputs or non-positive radii.
-pub fn calc_flux_density_from_flux(
-    psi: &[f64],
-    grids: (&[f64], &[f64]),
-    out: (&mut [f64], &mut [f64]),
-) -> Result<(), &'static str> {
+pub fn calc_flux_density_from_flux(psi: &[f64], grids: Grid, out: FieldMut) -> FluxResult {
     if grids.0.iter().any(|r| *r <= 0.0) {
         return Err("rmesh must be strictly positive");
     }
@@ -297,7 +238,7 @@ pub fn calc_flux_density_from_flux(
 /// * Mesh or path lengths differ, or interpolation inputs are invalid.
 pub fn self_inductance_distributed_axisymmetric_conductor(
     current: f64,
-    grid: (&[f64], &[f64]),
+    grid: Grid,
     mesh: (&[f64], &[f64]),
     b_part: (&[f64], &[f64]),
     psi_part: &[f64],
@@ -338,10 +279,10 @@ mod tests {
 
     #[test]
     fn reuse_flux_buffers_and_workspace() {
-        let r = Array::linspace(0.5, 1.1, 7);
-        let z = Array::linspace(-0.4, 0.4, 9);
+        // Only the second-order operator fits six radial points.
+        let (r, z) = (Array::linspace(0.5, 1.1, 6), Array::linspace(-0.4, 0.4, 9));
         let grids = (r.as_slice().unwrap(), z.as_slice().unwrap());
-        let solver = FluxSolver::new(grids).unwrap();
+        let solver = FluxSolver::with_order(grids, 2, Par::Seq).unwrap();
         let mut density = Array::zeros((r.len(), z.len()));
         density[[3, 4]] = -2.0;
         let density = density.as_slice_mut().unwrap();

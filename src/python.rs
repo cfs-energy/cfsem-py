@@ -3230,12 +3230,9 @@ fn gs_operator_order2(
     rs: PyReadonlyArray1<f64>,
     zs: PyReadonlyArray1<f64>,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<usize>>, Py<PyArray1<usize>>)> {
-    // Process inputs
     let (rs, zs) = slices!(rs, zs);
-
-    // Do calculations
-    let (vals, rows, cols) = physics::gradshafranov::gs_operator_order2(rs, zs);
-
+    let (vals, rows, cols) = physics::gradshafranov::try_gs_operator_order2(rs, zs)
+        .map_err(exceptions::PyValueError::new_err)?;
     Ok(py_arrays!(vals, rows, cols))
 }
 
@@ -3245,12 +3242,9 @@ fn gs_operator_order4(
     rs: PyReadonlyArray1<f64>,
     zs: PyReadonlyArray1<f64>,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<usize>>, Py<PyArray1<usize>>)> {
-    // Process inputs
     let (rs, zs) = slices!(rs, zs);
-
-    // Do calculations
-    let (vals, rows, cols) = physics::gradshafranov::gs_operator_order4(rs, zs);
-
+    let (vals, rows, cols) = physics::gradshafranov::try_gs_operator_order4(rs, zs)
+        .map_err(exceptions::PyValueError::new_err)?;
     Ok(py_arrays!(vals, rows, cols))
 }
 

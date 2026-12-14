@@ -52,7 +52,6 @@ from cfsem.bindings import (
     SolveResult,
 )
 from cfsem.flux_solver import (
-    _flat,
     calc_flux_density_from_flux,
     flux_solver,
     gradient_order4,
@@ -63,9 +62,7 @@ from cfsem.types import Array3xN
 
 from .cfsem import ellipe, ellipk, hyp2f1
 from .cfsem import DimensionalityError
-from .cfsem import (
-    self_inductance_distributed_axisymmetric_conductor as _self_inductance_distributed_axisymmetric_conductor,
-)
+from .cfsem import self_inductance_distributed_axisymmetric_conductor
 
 MU_0 = 4.0 * np.pi * 1e-7 * (1.0 + 5.5e-10)
 """
@@ -648,79 +645,6 @@ def self_inductance_circular_ring_wien(major_radius: NDArray, minor_radius: NDAr
     # because it is not in SI base units.
     self_inductance = MU_0 * major_radius * ((1 + 0.125 * ra2) * np.log(8 * ar) - 0.0083 * ra2 - 1.75)  # [H]
     return self_inductance  # [H]
-
-
-def self_inductance_distributed_axisymmetric_conductor(
-    current: float,
-    grid: tuple[NDArray, NDArray],
-    mesh: tuple[NDArray, NDArray],
-    b_part: tuple[NDArray, NDArray],
-    psi_part: NDArray,
-    mask: NDArray,
-    edge_path: tuple[NDArray, NDArray],
-) -> tuple[float, float, float]:
-    """
-    Calculation of a distributed conductor's self-inductance from two components:
-
-    * External inductance: the portion related to the poloidal flux exactly at the conductor edge
-    * Internal inductance: the portion related to the poloidal magnetic field inside the conductor,
-      where the filamentized method used for coils does not apply due to the parallel arrangement
-      and variable current density.
-
-    Note: the B-field and flux inputs are _not_ the total from all sources - they are only the
-    contribution from the distributed conductor under examination.
-
-    This calculation was developed for use with tokamak plasmas, but applies similarly to
-    other kinds of distributed axisymmetric conductor.
-
-    Assumptions:
-
-    * Cylindrically-symmetric, distributed, single-winding, contiguous conductor
-    * No high-magnetic-permeability materials in the vicinity
-    * Isopotential on the edge contour
-        * This is slightly less restrictive than isopotential on the section,
-          but notably does _not_ allow the calc to be used with, for example,
-          large, shell conductors where different regions are meaningfully
-          independent of each other.
-    * Conductor interior does not touch the edge of the computational domain
-        * At least one grid cell of padding is needed to support finite differences
-
-    References:
-        [1] S. Ejima, R. W. Callis, J. L. Luxon, R. D. Stambaugh, T. S. Taylor, and J. C. Wesley,
-            “Volt-second analysis and consumption in Doublet III plasmas,”
-            Nucl. Fusion, vol. 22, no. 10, pp. 1313-1319, Oct. 1982,
-            doi: [10.1088/0029-5515/22/10/006](https://doi.org/10.1088/0029-5515/22/10/006)
-
-        [2] J. A. Romero and J.-E. Contributors, “Plasma internal inductance dynamics in a tokamak,”
-            arXiv.org. Accessed: Dec. 21, 2023. [Online]. Available: https://arxiv.org/abs/1009.1984v1
-            doi: [10.1088/0029-5515/50/11/115002](https://doi.org/10.1088/0029-5515/50/11/115002)
-
-        [3] J. T. Wai and E. Kolemen, “GSPD: An algorithm for time-dependent tokamak equilibria design.”
-            arXiv, Jun. 22, 2023. Accessed: Sep. 15, 2023. [Online]. Available: https://arxiv.org/abs/2306.13163
-            doi: [10.48550/arXiv.2306.13163](https://doi.org/10.48550/arXiv.2306.13163)
-
-    Args:
-        current: [A] total toroidal current in this conductor
-        grid: [m] (1 X nr) grids of (R coords, Z coords)
-        mesh: [m] (nr X nz) meshgrids of (R coords, Z coords)
-        b_part: [T] (nr X nz) Flux density (R-component, Z-component) due to this conductor
-        psi_part: [V-s] or [T-m^2] (nr X nz) this conductor's poloidal flux field
-        mask: (nr X nz) positive mask of the conductor's interior region
-        edge_path: [m] (2 x N) closed (r, z) path along conductor edge
-
-    Returns:
-        (Lt, Li, Le) Total, internal, and external self-inductance components
-    """
-
-    return _self_inductance_distributed_axisymmetric_conductor(
-        current,
-        (_flat(grid[0]), _flat(grid[1])),
-        (_flat(mesh[0]), _flat(mesh[1])),
-        (_flat(b_part[0]), _flat(b_part[1])),
-        _flat(psi_part),
-        _flat(mask),
-        (_flat(edge_path[0]), _flat(edge_path[1])),
-    )
 
 
 def self_inductance_annular_ring(r: float, a: float, b: float) -> float:

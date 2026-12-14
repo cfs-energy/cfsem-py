@@ -1,9 +1,12 @@
+from collections.abc import Callable, Sequence
 from typing import Literal, TypeAlias, TypedDict
 
-from numpy import complex128, float32, float64, int64, uint64
+from numpy import bool_, complex128, float32, float64, floating, int64, integer, uint64
 from numpy.typing import NDArray
 from scipy.sparse import csc_matrix
 
+RealArray: TypeAlias = NDArray[bool_ | integer | floating]
+RealPair: TypeAlias = Sequence[RealArray] | RealArray
 FloatArray: TypeAlias = NDArray[float64]
 ComplexArray: TypeAlias = NDArray[complex128]
 ComplexInput: TypeAlias = complex | complex128 | ComplexArray
@@ -547,21 +550,28 @@ def gs_operator_order2(rs: FloatArray, zs: FloatArray) -> tuple[FloatArray, UInt
 def gs_operator_order4(rs: FloatArray, zs: FloatArray) -> tuple[FloatArray, UIntArray, UIntArray]: ...
 
 class FluxSolver:
-    def __init__(self, rs: FloatArray, zs: FloatArray, *, par: bool = True) -> None: ...
-    def solve(self, rhs: FloatArray, nrhs: int) -> FloatArray: ...
+    def __call__(self, rhs: RealArray) -> FloatArray: ...
 
-def flux_rhs(rs: FloatArray, zs: FloatArray, current_density: FloatArray) -> FloatArray: ...
-def sum_flux_tables(current_density: FloatArray, cell_area: float, tables: FloatArray) -> FloatArray: ...
-def gradient_order4(values: FloatArray, xs: FloatArray, ys: FloatArray) -> ArrayPair: ...
-def calc_flux_density_from_flux(psi: FloatArray, rs: FloatArray, zs: FloatArray) -> ArrayPair: ...
+def flux_solver(grids: RealPair, *, par: bool = True) -> FluxSolver: ...
+def solve_flux_axisymmetric(
+    grids: RealPair,
+    meshes: RealPair,
+    current_density: RealArray,
+    solver: Callable[[FloatArray], RealArray] | None = None,
+    *,
+    par: bool = True,
+) -> FloatMatrix: ...
+def sum_flux_tables(current_density: RealArray, cell_area: float, tables: RealArray) -> FloatMatrix: ...
+def gradient_order4(z: RealArray, xmesh: RealArray, ymesh: RealArray) -> ArrayPair: ...
+def calc_flux_density_from_flux(psi: RealArray, rmesh: RealArray, zmesh: RealArray) -> ArrayPair: ...
 def self_inductance_distributed_axisymmetric_conductor(
     current: float,
-    grid: ArrayPair,
-    mesh: ArrayPair,
-    b_part: ArrayPair,
-    psi_part: FloatArray,
-    mask: FloatArray,
-    edge_path: ArrayPair,
+    grid: RealPair,
+    mesh: RealPair,
+    b_part: RealPair,
+    psi_part: RealArray,
+    mask: RealArray,
+    edge_path: RealPair,
 ) -> tuple[float, float, float]: ...
 def flux_density_triangle_mesh(
     obs: FloatMatrix,

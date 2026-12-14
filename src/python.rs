@@ -1,5 +1,5 @@
-use faer::Par;
-use faer::dyn_stack::{MemBuffer, MemStack};
+mod flux;
+
 use numpy::Element as NumpyElement;
 use numpy::borrow::{
     PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn, PyReadwriteArray1,
@@ -3254,174 +3254,6 @@ fn gs_operator_order4(
     Ok(py_arrays!(vals, rows, cols))
 }
 
-/// Python owner of reusable sparse flux factors and solve workspace.
-#[pyclass(name = "FluxSolver", module = "cfsem.cfsem")]
-struct PyFluxSolver {
-    inner: physics::flux_solver::FluxSolver,
-    workspaces: std::sync::Mutex<Vec<MemBuffer>>,
-}
-
-#[pymethods]
-impl PyFluxSolver {
-    #[new]
-    #[pyo3(signature = (rs, zs, *, par=true))]
-    fn new(
-        py: Python<'_>,
-        rs: PyReadonlyArray1<f64>,
-        zs: PyReadonlyArray1<f64>,
-        par: bool,
-    ) -> PyResult<Self> {
-        let grids = (rs.as_slice()?, zs.as_slice()?);
-        let par = if par { Par::rayon(0) } else { Par::Seq };
-        let inner = py
-            .detach(|| physics::flux_solver::FluxSolver::new_with_parallelism(grids, par))
-            .map_err(exceptions::PyValueError::new_err)?;
-        let memory = MemBuffer::new(inner.solve_scratch(1));
-        Ok(Self {
-            inner,
-            workspaces: std::sync::Mutex::new(vec![memory]),
-        })
-    }
-
-    /// Solve flattened column-major right-hand sides sequentially with cached factors and workspace.
-    fn solve(
-        &self,
-        py: Python<'_>,
-        rhs: PyReadonlyArray1<f64>,
-        nrhs: usize,
-    ) -> PyResult<Py<PyArray1<f64>>> {
-        let rhs = rhs.as_slice()?;
-        let n = self.inner.size();
-        if n.checked_mul(nrhs) != Some(rhs.len()) {
-            return Err(exceptions::PyValueError::new_err(
-                "RHS shape must match the flux operator",
-            ));
-        }
-        let required = self.inner.solve_scratch(nrhs);
-        let mut out = rhs.to_vec();
-        py.detach(|| {
-            // Each concurrent solve owns its workspace. The pool lock is released before solving.
-            let pool = || {
-                self.workspaces
-                    .lock()
-                    .map_err(|_| "Flux solve workspace lock is poisoned")
-            };
-            let cached = pool()?.pop();
-            let mut memory = cached.unwrap_or_else(|| MemBuffer::new(required));
-            if !MemStack::new(&mut memory).can_hold(required) {
-                memory = MemBuffer::new(required);
-            }
-            let result = self
-                .inner
-                .solve_in_place(&mut out, nrhs, MemStack::new(&mut memory));
-            pool()?.push(memory);
-            result
-        })
-        .map_err(exceptions::PyValueError::new_err)?;
-        Ok(PyArray1::from_vec(py, out).unbind())
-    }
-}
-
-#[pyfunction]
-fn flux_rhs(
-    py: Python<'_>,
-    rs: PyReadonlyArray1<f64>,
-    zs: PyReadonlyArray1<f64>,
-    current_density: PyReadonlyArray1<f64>,
-) -> PyResult<Py<PyArray1<f64>>> {
-    let grids = (rs.as_slice()?, zs.as_slice()?);
-    let current_density = current_density.as_slice()?;
-    let mut out = vec![0.0; current_density.len()];
-    py.detach(|| {
-        let count = current_density
-            .iter()
-            .filter(|&&current| current != 0.0)
-            .count();
-        let mut sources = vec![(0.0, 0.0, 0.0); count];
-        physics::flux_solver::flux_rhs_par(grids, current_density, &mut sources, &mut out)
-    })
-    .map_err(exceptions::PyValueError::new_err)?;
-    Ok(PyArray1::from_vec(py, out).unbind())
-}
-
-#[pyfunction]
-fn sum_flux_tables(
-    py: Python<'_>,
-    current_density: PyReadonlyArray1<f64>,
-    cell_area: f64,
-    tables: PyReadonlyArray1<f64>,
-) -> PyResult<Py<PyArray1<f64>>> {
-    let current_density = current_density.as_slice()?;
-    let tables = tables.as_slice()?;
-    let mut out = vec![0.0; current_density.len()];
-    py.detach(|| {
-        physics::flux_solver::sum_flux_tables_par(current_density, cell_area, tables, &mut out)
-    })
-    .map_err(exceptions::PyValueError::new_err)?;
-    Ok(PyArray1::from_vec(py, out).unbind())
-}
-
-#[pyfunction]
-fn gradient_order4(
-    py: Python<'_>,
-    values: PyReadonlyArray1<f64>,
-    xs: PyReadonlyArray1<f64>,
-    ys: PyReadonlyArray1<f64>,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    let values = values.as_slice()?;
-    let grids = (xs.as_slice()?, ys.as_slice()?);
-    let (mut dx, mut dy) = (vec![0.0; values.len()], vec![0.0; values.len()]);
-    py.detach(|| physics::flux_solver::gradient_order4(values, grids, (&mut dx, &mut dy)))
-        .map_err(exceptions::PyValueError::new_err)?;
-    Ok((
-        PyArray1::from_vec(py, dx).unbind(),
-        PyArray1::from_vec(py, dy).unbind(),
-    ))
-}
-
-#[pyfunction]
-fn calc_flux_density_from_flux(
-    py: Python<'_>,
-    psi: PyReadonlyArray1<f64>,
-    rs: PyReadonlyArray1<f64>,
-    zs: PyReadonlyArray1<f64>,
-) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    let psi = psi.as_slice()?;
-    let grids = (rs.as_slice()?, zs.as_slice()?);
-    let (mut br, mut bz) = (vec![0.0; psi.len()], vec![0.0; psi.len()]);
-    py.detach(|| physics::flux_solver::calc_flux_density_from_flux(psi, grids, (&mut br, &mut bz)))
-        .map_err(exceptions::PyValueError::new_err)?;
-    Ok((
-        PyArray1::from_vec(py, br).unbind(),
-        PyArray1::from_vec(py, bz).unbind(),
-    ))
-}
-
-#[pyfunction]
-fn self_inductance_distributed_axisymmetric_conductor(
-    py: Python<'_>,
-    current: f64,
-    grid: (PyReadonlyArray1<f64>, PyReadonlyArray1<f64>),
-    mesh: (PyReadonlyArray1<f64>, PyReadonlyArray1<f64>),
-    b_part: (PyReadonlyArray1<f64>, PyReadonlyArray1<f64>),
-    psi_part: PyReadonlyArray1<f64>,
-    mask: PyReadonlyArray1<f64>,
-    edge_path: (PyReadonlyArray1<f64>, PyReadonlyArray1<f64>),
-) -> PyResult<(f64, f64, f64)> {
-    let grid = (grid.0.as_slice()?, grid.1.as_slice()?);
-    let mesh = (mesh.0.as_slice()?, mesh.1.as_slice()?);
-    let b_part = (b_part.0.as_slice()?, b_part.1.as_slice()?);
-    let psi_part = psi_part.as_slice()?;
-    let mask = mask.as_slice()?;
-    let edge_path = (edge_path.0.as_slice()?, edge_path.1.as_slice()?);
-    py.detach(|| {
-        physics::flux_solver::self_inductance_distributed_axisymmetric_conductor(
-            current, grid, mesh, b_part, psi_part, mask, edge_path,
-        )
-    })
-    .map_err(exceptions::PyValueError::new_err)
-}
-
 /// Python bindings for cfsemrs::math::ellipe
 #[pyfunction]
 fn ellipe(x: f64) -> f64 {
@@ -4550,15 +4382,7 @@ fn _cfsem(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Differential operators
     add_functions!(m, gs_operator_order2, gs_operator_order4);
-    m.add_class::<PyFluxSolver>()?;
-    add_functions!(
-        m,
-        flux_rhs,
-        sum_flux_tables,
-        gradient_order4,
-        calc_flux_density_from_flux,
-        self_inductance_distributed_axisymmetric_conductor,
-    );
+    flux::register(m)?;
 
     // Pure math
     add_functions!(m, ellipe, ellipk, hyp2f1);

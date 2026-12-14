@@ -5,8 +5,6 @@ from pytest import raises
 import cfsem
 from cfsem.flux_solver import gradient_order4
 
-ValidationError = (AssertionError, ValueError)
-
 
 def test_gradient_order4():
     """Make sure order 2 and order 4 gradients converge to the same value"""
@@ -72,7 +70,7 @@ def test_gradient_order4_rejects_5x5_grid():
     xmesh, ymesh = np.meshgrid(xgrid, ygrid, indexing="ij")
     z = 2.0 * xmesh - 3.0 * ymesh
 
-    with raises(ValidationError, match="at least 6 points"):
+    with raises(ValueError, match="at least 6 points"):
         gradient_order4(z, xmesh, ymesh)
 
 
@@ -110,7 +108,7 @@ def test_calc_flux_density_from_flux_rejects_axis_inclusive_mesh():
     rmesh, zmesh = np.meshgrid(rgrid, zgrid, indexing="ij")
     psi = rmesh**2 + zmesh
 
-    with raises(ValidationError, match="strictly positive"):
+    with raises(ValueError, match="strictly positive"):
         cfsem.calc_flux_density_from_flux(psi, rmesh, zmesh)
 
 
@@ -146,31 +144,31 @@ def test_flux_solver_reuse_and_boundary_condition():
 
 def test_flux_solver_rejects_non_increasing_and_axis_inclusive_grids():
     zgrid = np.linspace(-0.4, 0.4, 19)
-    with raises(ValidationError, match="strictly positive"):
+    with raises(ValueError, match="strictly positive"):
         cfsem.flux_solver((np.linspace(0.0, 1.4, 17), zgrid))
 
-    with raises(ValidationError, match="rgrid must be strictly increasing"):
+    with raises(ValueError, match="rgrid must be strictly increasing"):
         cfsem.flux_solver((np.array([0.6, 0.65, 0.65, *np.linspace(0.7, 1.4, 14)]), zgrid))
 
-    with raises(ValidationError, match="strictly increasing"):
+    with raises(ValueError, match="strictly increasing"):
         cfsem.flux_solver((np.linspace(0.6, 1.4, 17), zgrid[::-1]))
 
     irregular_rgrid = np.linspace(0.6, 1.4, 17)
     irregular_rgrid[5] += 1.0e-3
-    with raises(ValidationError, match="rgrid must be regular"):
+    with raises(ValueError, match="rgrid must be regular"):
         cfsem.flux_solver((irregular_rgrid, zgrid))
 
     irregular_zgrid = np.linspace(-0.4, 0.4, 19)
     irregular_zgrid[7] += 1.0e-3
-    with raises(ValidationError, match="zgrid must be regular"):
+    with raises(ValueError, match="zgrid must be regular"):
         cfsem.flux_solver((np.linspace(0.6, 1.4, 17), irregular_zgrid))
 
 
 def test_flux_solver_rejects_grids_too_short_for_order4_gs_stencil():
-    with raises(ValidationError, match="at least 7 points"):
+    with raises(ValueError, match="at least 7 points"):
         cfsem.flux_solver((np.linspace(0.6, 1.4, 6), np.linspace(-0.4, 0.4, 19)))
 
-    with raises(ValidationError, match="at least 7 points"):
+    with raises(ValueError, match="at least 7 points"):
         cfsem.flux_solver((np.linspace(0.6, 1.4, 17), np.linspace(-0.4, 0.4, 6)))
 
 
@@ -181,7 +179,7 @@ def test_flux_solver_rejects_source_current_on_boundary():
     current_density = np.zeros_like(rmesh)
     current_density[0, 5] = 2.5e6
 
-    with raises(ValidationError, match="finite-difference boundary"):
+    with raises(ValueError, match="finite-difference boundary"):
         cfsem.solve_flux_axisymmetric((rgrid, zgrid), (rmesh, zmesh), current_density)
 
 
@@ -191,7 +189,7 @@ def test_flux_solver_rejects_default_meshgrid_layout_when_unambiguous():
     rmesh, zmesh = np.meshgrid(rgrid, zgrid)
     current_density = np.zeros_like(rmesh)
 
-    with raises(ValidationError, match="transposed|indexing='ij'"):
+    with raises(ValueError, match="transposed|indexing='ij'"):
         cfsem.solve_flux_axisymmetric((rgrid, zgrid), (rmesh, zmesh), current_density)
 
 
@@ -201,7 +199,7 @@ def test_flux_solver_rejects_default_meshgrid_layout_for_square_grids():
     rmesh, zmesh = np.meshgrid(rgrid, zgrid)
     current_density = np.zeros_like(rmesh)
 
-    with raises(ValidationError, match="consistent with grids|indexing='ij'"):
+    with raises(ValueError, match="consistent with grids|indexing='ij'"):
         cfsem.solve_flux_axisymmetric((rgrid, zgrid), (rmesh, zmesh), current_density)
 
 
@@ -211,12 +209,12 @@ def test_flux_solver_rejects_mesh_shape_and_axis_content_mismatches():
     rmesh, zmesh = np.meshgrid(rgrid, zgrid, indexing="ij")
     current_density = np.zeros_like(rmesh)
 
-    with raises(ValidationError, match=r"must all have shape \(17, 19\)"):
+    with raises(ValueError, match=r"must all have shape \(17, 19\)"):
         cfsem.solve_flux_axisymmetric((rgrid, zgrid), (rmesh, zmesh), current_density[:-1, :])
 
     bad_rmesh = rmesh.copy()
     bad_rmesh[:, 0] += 0.1
-    with raises(ValidationError, match="consistent with grids"):
+    with raises(ValueError, match="consistent with grids"):
         cfsem.solve_flux_axisymmetric((rgrid, zgrid), (bad_rmesh, zmesh), current_density)
 
 
@@ -263,18 +261,21 @@ def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
             assert_allclose(flux(solver=solver, par=par), expected, rtol=1e-10, atol=1e-11)
 
 
-def test_complex_strided_gradient_and_flux_recovery():
+def test_strided_gradient_and_flux_recovery():
     r, z = np.linspace(0.5, 1.6, 12), np.linspace(-0.4, 0.4, 14)
     rm, zm = np.meshgrid(r, z, indexing="ij")
-    psi = ((1.0 + 2.0j) * (rm**4 + zm**3))[::2, ::2]
+    psi = (rm**4 + zm**3)[::2, ::2]
     rm, zm = rm[::2, ::2], zm[::2, ::2]
     # A quartic polynomial checks both central and one-sided stencils exactly.
-    dr, dz = cfsem.gradient_order4(psi, rm, zm)
-    np.testing.assert_allclose(dr, (1.0 + 2.0j) * 4.0 * rm**3, atol=1e-11)
-    np.testing.assert_allclose(dz, (1.0 + 2.0j) * 3.0 * zm**2, atol=1e-11)
-    br, bz = cfsem.calc_flux_density_from_flux(psi, rm, zm)
-    np.testing.assert_allclose(br, -dz / (2 * np.pi * rm), atol=1e-11)
-    np.testing.assert_allclose(bz, dr / (2 * np.pi * rm), atol=1e-11)
+    dr, dz = cfsem.gradient_order4(z=psi, xmesh=rm, ymesh=zm)
+    assert_allclose(dr, 4.0 * rm**3, atol=1e-11)
+    assert_allclose(dz, 3.0 * zm**2, atol=1e-11)
+    br, bz = cfsem.calc_flux_density_from_flux(psi=psi, rmesh=rm, zmesh=zm)
+    assert_allclose(br, -dz / (2 * np.pi * rm), atol=1e-11)
+    assert_allclose(bz, dr / (2 * np.pi * rm), atol=1e-11)
+    for operator in (gradient_order4, cfsem.calc_flux_density_from_flux):
+        with raises(TypeError):
+            operator(psi + 1j, rm, zm)
     with raises(ValueError, match="same 2D shape"):
         cfsem.gradient_order4(psi.ravel(), rm, zm)
 
@@ -290,6 +291,9 @@ def test_flux_table_sum_accepts_both_layouts_and_signed_currents():
     np.testing.assert_array_equal(cfsem.sum_flux_tables(density * 0.0, 0.25, tables), np.zeros((2, 2)))
     with raises(ValueError, match="tables must have shape"):
         cfsem.sum_flux_tables(density, 0.25, tables[..., :1])
+    # NumPy complex scalars can otherwise lose their imaginary part during conversion.
+    with raises(TypeError):
+        cfsem.sum_flux_tables(density, np.complex128(0.25 + 1j), tables)  # ty: ignore[invalid-argument-type]
 
 
 def test_distributed_inductance_on_nonuniform_mesh():

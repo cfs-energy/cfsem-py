@@ -7,7 +7,8 @@
     * Add a reusable faer sparse LU flux solver, flux-table summation, fourth-order field recovery, and distributed-conductor inductance with interpn interpolation.
     * Accept contiguous slices and caller-provided output buffers and solve workspace.
 * Python
-    * Use the Rust calculations through the existing flux, field-recovery, and distributed-conductor inductance APIs.
+    * The flux, field-recovery, and distributed-conductor inductance bindings accept real NumPy arrays directly.
+      Complex inputs raise `TypeError` in these functions and in `gradient_order4`.
     * Add `sum_flux_tables` for precomputed source-cell flux responses.
     * Keep Python `interpn` as a test dependency; interpolation at runtime uses Rust.
     * Rust validation now raises `ValueError` for invalid grids in `flux_solver` and `solve_flux_axisymmetric`.

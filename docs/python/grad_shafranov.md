@@ -21,6 +21,8 @@ Key preconditions:
 ::: cfsem.calc_flux_density_from_flux
 
 ::: cfsem.flux_solver
+    options:
+      members: [flux_solver]
 
 ::: cfsem.solve_flux_axisymmetric
 

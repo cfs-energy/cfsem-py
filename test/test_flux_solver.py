@@ -177,12 +177,11 @@ def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
     with raises(TypeError):
         solve(rhs.astype(complex))
 
-    # Concurrent callers can share the factorization and its cached workspace.
-    concurrent_rhs = np.tile(rhs, (1, 20))
-    expected = reference(concurrent_rhs)
+    # Concurrent calls on the same factors must match serial solves exactly.
+    systems = [scale * rhs for scale in range(1, 9)]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        for result in pool.map(solve, [concurrent_rhs] * 8):
-            assert_allclose(result, expected, rtol=1e-10, atol=1e-11)
+        for values, result in zip(systems, pool.map(solve, systems), strict=True):
+            np.testing.assert_array_equal(result, solve(values))
 
     # SciPy is an independent reference and a callback that accepts no `par` keyword.
     density = -2.5e6 * ((abs(meshes[0] - 1.0) < 0.1) & (abs(meshes[1]) < 0.1))

@@ -11,7 +11,6 @@ use numpy::{
 use pyo3::Borrowed;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use std::sync::Mutex;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFluxSolver>()?;
@@ -38,13 +37,6 @@ fn as_array<'py>(obj: &Bound<'py, PyAny>, real_only: bool) -> PyResult<Bound<'py
     Ok(a)
 }
 
-fn real_scalar(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
-    if obj.hasattr("dtype")? {
-        as_array(obj, true)?;
-    }
-    obj.extract()
-}
-
 /// Borrow aligned C-order float64 inputs. NumPy converts other real inputs at the binding.
 struct Reals<'py>(PyReadonlyArrayDyn<'py, f64>);
 
@@ -52,14 +44,13 @@ impl<'py> FromPyObject<'_, 'py> for Reals<'py> {
     type Error = PyErr;
 
     fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        match obj.cast::<PyArrayDyn<f64>>() {
-            Ok(a) if a.is_c_contiguous() && a.is_aligned() => Ok(Self(a.try_readonly()?)),
-            _ => {
-                let np = obj.py().import("numpy")?;
-                let a = np.call_method1("require", (as_array(&obj, true)?, "float64", "CA"))?;
-                Ok(Self(a.extract()?))
-            }
+        let array = obj.cast::<PyArrayDyn<f64>>().ok();
+        if let Some(a) = array.filter(|a| a.is_c_contiguous() && a.is_aligned()) {
+            return Ok(Self(a.try_readonly()?));
         }
+        let np = obj.py().import("numpy")?;
+        let a = np.call_method1("require", (as_array(&obj, true)?, "float64", "CA"))?;
+        Ok(Self(a.extract()?))
     }
 }
 
@@ -76,11 +67,8 @@ fn axes<'a>([r, z]: &'a [Reals; 2]) -> PyResult<(&'a [f64], &'a [f64])> {
 }
 
 /// Reusable sparse LU factors for the fourth-order Grad–Shafranov operator.
-#[pyclass(name = "FluxSolver", module = "cfsem.cfsem")]
-struct PyFluxSolver {
-    inner: flux::FluxSolver,
-    workspaces: Mutex<Vec<MemBuffer>>,
-}
+#[pyclass(frozen, name = "FluxSolver", module = "cfsem.cfsem")]
+struct PyFluxSolver(flux::FluxSolver);
 
 /// Factor the fourth-order Grad–Shafranov operator for repeated solves.
 ///
@@ -95,29 +83,16 @@ struct PyFluxSolver {
 fn flux_solver(py: Python<'_>, grids: [Reals; 2], par: bool) -> PyResult<PyFluxSolver> {
     let grids = axes(&grids)?;
     let par = if par { Par::rayon(0) } else { Par::Seq };
-    let inner = py
-        .detach(|| flux::FluxSolver::new_with_parallelism(grids, par))
-        .map_err(PyValueError::new_err)?;
-    let workspaces = Mutex::new(vec![MemBuffer::new(inner.solve_scratch(1))]);
-    Ok(PyFluxSolver { inner, workspaces })
+    py.detach(|| flux::FluxSolver::new_with_parallelism(grids, par))
+        .map(PyFluxSolver)
+        .map_err(PyValueError::new_err)
 }
 
 impl PyFluxSolver {
     fn solve(&self, py: Python<'_>, out: &mut [f64], nrhs: usize) -> PyResult<()> {
-        let required = self.inner.solve_scratch(nrhs);
         py.detach(|| {
-            // Release the pool lock before solving so concurrent calls can share the factors.
-            let lock_error = "Flux solve workspace lock is poisoned";
-            let pool = || self.workspaces.lock().map_err(|_| lock_error);
-            let cached = pool()?.pop();
-            let mut memory = cached.unwrap_or_else(|| MemBuffer::new(required));
-            if !MemStack::new(&mut memory).can_hold(required) {
-                memory = MemBuffer::new(required);
-            }
-            let scratch = MemStack::new(&mut memory);
-            let result = self.inner.solve_in_place(out, nrhs, scratch);
-            pool()?.push(memory);
-            result
+            let mut memory = MemBuffer::new(self.0.solve_scratch(nrhs));
+            self.0.solve_in_place(out, nrhs, MemStack::new(&mut memory))
         })
         .map_err(PyValueError::new_err)
     }
@@ -129,8 +104,8 @@ impl PyFluxSolver {
     fn __call__<'py>(&self, rhs: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
         let rhs = as_array(rhs, false)?;
         let nrhs = match rhs.shape() {
-            [n] if *n == self.inner.size() => 1,
-            [n, k] if *n == self.inner.size() => *k,
+            [n] if *n == self.0.size() => 1,
+            [n, k] if *n == self.0.size() => *k,
             _ => return invalid("RHS shape must match the flux operator"),
         };
         // NumPy's safe cast rejects complex values and copies once into faer's column-major output.
@@ -187,13 +162,11 @@ fn solve_flux_axisymmetric<'py>(
 
     match solver {
         None => flux_solver(py, grids, par)?.solve(py, &mut rhs, 1)?,
-        Some(f) => match f.cast::<PyFluxSolver>() {
-            Ok(lu) => lu.borrow().solve(py, &mut rhs, 1)?,
-            Err(_) => {
-                let result = f.call1((PyArray1::from_vec(py, rhs),))?;
-                return result.extract::<Reals>()?.0.reshape([nr, nz]);
-            }
-        },
+        Some(f) if let Ok(lu) = f.cast::<PyFluxSolver>() => lu.get().solve(py, &mut rhs, 1)?,
+        Some(f) => {
+            let result = f.call1((PyArray1::from_vec(py, rhs),))?;
+            return result.extract::<Reals>()?.0.reshape([nr, nz]);
+        }
     }
     PyArray1::from_vec(py, rhs).reshape([nr, nz])
 }
@@ -203,23 +176,21 @@ type MatrixPair = (Py<PyArray2<f64>>, Py<PyArray2<f64>>);
 type Derivative =
     fn(&[f64], (&[f64], &[f64]), (&mut [f64], &mut [f64])) -> Result<(), &'static str>;
 
-fn mesh_derivatives(values: Reals, meshes: [Reals; 2], kernel: Derivative) -> PyResult<MatrixPair> {
-    let [xmesh, ymesh] = meshes;
+fn mesh_derivatives(values: Reals, [x, y]: [Reals; 2], kernel: Derivative) -> PyResult<MatrixPair> {
     let py = values.0.py();
     let shape = values.0.shape();
-    if shape.len() != 2 || xmesh.0.shape() != shape || ymesh.0.shape() != shape {
+    if shape.len() != 2 || x.0.shape() != shape || y.0.shape() != shape {
         return invalid("values and coordinate meshes must have the same 2D shape");
     }
     let (nx, ny) = (shape[0], shape[1]);
     if nx == 0 || ny == 0 {
         return invalid("Each grid dimension must have at least 6 points");
     }
-    let (values, xmesh, ymesh) = slices!(values.0, xmesh.0, ymesh.0);
-    let ys = &ymesh[..ny];
+    let (values, xmesh, ymesh) = slices!(values.0, x.0, y.0);
     let (mut dx, mut dy) = (vec![0.0; values.len()], vec![0.0; values.len()]);
     py.detach(|| {
         let xs: Vec<_> = xmesh.iter().step_by(ny).copied().collect();
-        kernel(values, (&xs, ys), (&mut dx, &mut dy))
+        kernel(values, (&xs, &ymesh[..ny]), (&mut dx, &mut dy))
     })
     .map_err(PyValueError::new_err)?;
     let matrix = |v| PyArray1::from_vec(py, v).reshape([nx, ny]);
@@ -280,7 +251,7 @@ fn calc_flux_density_from_flux(psi: Reals, rmesh: Reals, zmesh: Reals) -> PyResu
 ///     (total, internal, external) self-inductance in H.
 #[pyfunction]
 fn self_inductance_distributed_axisymmetric_conductor(
-    #[pyo3(from_py_with = real_scalar)] current: f64,
+    current: &Bound<'_, PyAny>,
     grid: [Reals; 2],
     mesh: [Reals; 2],
     b_part: [Reals; 2],
@@ -288,7 +259,11 @@ fn self_inductance_distributed_axisymmetric_conductor(
     mask: Reals,
     edge_path: [Reals; 2],
 ) -> PyResult<(f64, f64, f64)> {
-    let py = psi_part.0.py();
+    let py = current.py();
+    if current.hasattr("dtype")? {
+        as_array(current, true)?;
+    }
+    let current = current.extract()?;
     let grid = axes(&grid)?;
     let shape = [grid.0.len(), grid.1.len()];
     let mut inputs = mesh.iter().chain(&b_part).chain([&psi_part, &mask]);

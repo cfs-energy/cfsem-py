@@ -121,17 +121,14 @@ fn regular_grid((r, z): (&[f64], &[f64])) -> Result<(f64, f64), &'static str> {
     if r.len() < 7 || z.len() < 7 {
         return Err("rgrid and zgrid must each have at least 7 points");
     }
-    if r.iter().any(|x| !x.is_finite() || *x <= 0.0) {
-        return Err("rgrid must be finite and strictly positive");
-    }
-    if r.windows(2).any(|w| w[1] <= w[0]) {
-        return Err("rgrid must be strictly increasing");
-    }
-    if z.windows(2).any(|w| w[1] <= w[0]) {
-        return Err("zgrid must be strictly increasing");
+    if r[0] <= 0.0 {
+        return Err("rgrid must be strictly positive");
     }
     let dr = (r[r.len() - 1] - r[0]) / (r.len() - 1) as f64;
     let dz = (z[z.len() - 1] - z[0]) / (z.len() - 1) as f64;
+    if dr <= 0.0 || dz <= 0.0 {
+        return Err("rgrid and zgrid must be strictly increasing");
+    }
     check_regular_spacing(r, dr).map_err(|_| "rgrid must be regular")?;
     check_regular_spacing(z, dz).map_err(|_| "zgrid must be regular")?;
     Ok((dr, dz))
@@ -362,12 +359,11 @@ pub fn self_inductance_distributed_axisymmetric_conductor(
     mask: &[f64],
     edge_path: (&[f64], &[f64]),
 ) -> Result<(f64, f64, f64), &'static str> {
-    let n = mesh_len(grid)?;
-    check_length!(n, mesh.0, mesh.1, b_part.0, b_part.1, psi_part, mask);
+    let (n, nr, nz) = (mesh_len(grid)?, grid.0.len(), grid.1.len());
+    check_length!(n, mesh.0, mesh.1, b_part.0, b_part.1, mask);
     check_length!(edge_path.0.len(), edge_path.1);
     let grids = [grid.0, grid.1];
     let interpolator = MulticubicRectilinear::new(&grids, psi_part, true)?;
-    let (nr, nz) = (grid.0.len(), grid.1.len());
     let mut energy_integral = 0.0;
     for index in 0..n {
         let (i, j) = (index / nz, index % nz);

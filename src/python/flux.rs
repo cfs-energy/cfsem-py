@@ -26,13 +26,13 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)
 }
 
-// Check before conversion: NumPy can cast complex arrays to float and discard the imaginary part.
-fn real_array<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyUntypedArray>> {
+// Check the dtype before conversions that can silently discard the imaginary part.
+fn as_array<'py>(obj: &Bound<'py, PyAny>, real_only: bool) -> PyResult<Bound<'py, PyUntypedArray>> {
     let a = obj.cast_exact::<PyUntypedArray>().cloned().or_else(|_| {
         let a = obj.py().import("numpy")?.call_method1("asarray", (obj,))?;
         a.cast_into().map_err(PyErr::from)
     })?;
-    if !matches!(a.dtype().kind(), b'b' | b'i' | b'u' | b'f') {
+    if real_only && !matches!(a.dtype().kind(), b'b' | b'i' | b'u' | b'f') {
         return Err(PyTypeError::new_err("Expected real numeric values"));
     }
     Ok(a)
@@ -40,7 +40,7 @@ fn real_array<'py>(obj: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyUntypedArra
 
 fn real_scalar(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
     if obj.hasattr("dtype")? {
-        real_array(obj)?;
+        as_array(obj, true)?;
     }
     obj.extract()
 }
@@ -56,7 +56,7 @@ impl<'py> FromPyObject<'_, 'py> for Reals<'py> {
             Ok(a) if a.is_c_contiguous() && a.is_aligned() => Ok(Self(a.try_readonly()?)),
             _ => {
                 let np = obj.py().import("numpy")?;
-                let a = np.call_method1("require", (real_array(&obj)?, "float64", "CA"))?;
+                let a = np.call_method1("require", (as_array(&obj, true)?, "float64", "CA"))?;
                 Ok(Self(a.extract()?))
             }
         }
@@ -127,16 +127,15 @@ impl PyFluxSolver {
 impl PyFluxSolver {
     /// Solve a real RHS of shape (nr*nz,) or (nr*nz, k). Return flux (Wb) with the same shape.
     fn __call__<'py>(&self, rhs: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
-        let rhs = real_array(rhs)?;
+        let rhs = as_array(rhs, false)?;
         let nrhs = match rhs.shape() {
             [n] if *n == self.inner.size() => 1,
             [n, k] if *n == self.inner.size() => *k,
             _ => return invalid("RHS shape must match the flux operator"),
         };
-        // Copy once into the result. faer overwrites its column-major input.
-        let out = rhs
-            .call_method1("astype", ("float64", "F", "safe", false, true))?
-            .cast_into::<PyArrayDyn<f64>>()?;
+        // NumPy's safe cast rejects complex values and copies once into faer's column-major output.
+        let copy = rhs.call_method1("astype", ("float64", "F", "safe", false, true))?;
+        let out = copy.cast_into::<PyArrayDyn<f64>>()?;
         self.solve(rhs.py(), out.try_readwrite()?.as_slice_mut()?, nrhs)?;
         Ok(out)
     }
@@ -165,11 +164,7 @@ fn solve_flux_axisymmetric<'py>(
     let (r, z) = axes(&grids)?;
     let (nr, nz) = (r.len(), z.len());
     let [rm, zm] = meshes;
-    let shapes = [rm.0.shape(), zm.0.shape(), current_density.0.shape()];
-    if shapes != [[nr, nz]; 3] {
-        if shapes == [[nz, nr]; 3] {
-            return invalid("Meshes appear transposed. Use np.meshgrid(..., indexing='ij')");
-        }
+    if [rm.0.shape(), zm.0.shape(), current_density.0.shape()] != [[nr, nz]; 3] {
         return invalid(format!(
             "Meshes and current_density must all have shape ({nr}, {nz})"
         ));
@@ -251,9 +246,6 @@ fn mesh_derivatives(values: Reals, meshes: [Reals; 2], field: bool) -> PyResult<
     py.detach(|| {
         let xs: Vec<_> = xmesh.iter().step_by(ny).copied().collect();
         let kernel = if field {
-            if xmesh.iter().any(|&r| r <= 0.0) {
-                return Err("rmesh must be strictly positive");
-            }
             flux::calc_flux_density_from_flux
         } else {
             flux::gradient_order4

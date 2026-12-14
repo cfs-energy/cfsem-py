@@ -142,26 +142,25 @@ def test_flux_solver_reuse_and_boundary_condition():
         assert np.allclose(psi[r_slice, z_slice], psi_expected)
 
 
-def test_flux_solver_rejects_non_increasing_and_axis_inclusive_grids():
+def test_flux_solver_rejects_invalid_grids():
+    rgrid = np.linspace(0.6, 1.4, 17)
     zgrid = np.linspace(-0.4, 0.4, 19)
     with raises(ValueError, match="strictly positive"):
         cfsem.flux_solver((np.linspace(0.0, 1.4, 17), zgrid))
 
-    with raises(ValueError, match="rgrid must be strictly increasing"):
-        cfsem.flux_solver((np.array([0.6, 0.65, 0.65, *np.linspace(0.7, 1.4, 14)]), zgrid))
+    for grids in ((rgrid[::-1], zgrid), (rgrid, zgrid[::-1])):
+        with raises(ValueError, match="strictly increasing"):
+            cfsem.flux_solver(grids)
 
-    with raises(ValueError, match="strictly increasing"):
-        cfsem.flux_solver((np.linspace(0.6, 1.4, 17), zgrid[::-1]))
-
-    irregular_rgrid = np.linspace(0.6, 1.4, 17)
-    irregular_rgrid[5] += 1.0e-3
-    with raises(ValueError, match="rgrid must be regular"):
-        cfsem.flux_solver((irregular_rgrid, zgrid))
-
-    irregular_zgrid = np.linspace(-0.4, 0.4, 19)
-    irregular_zgrid[7] += 1.0e-3
+    # The endpoints still increase when an interior step is zero, reversed, or irregular.
+    for value in (rgrid[4], rgrid[3], rgrid[5] + 1e-3, np.nan):
+        bad_r = rgrid.copy()
+        bad_r[5] = value
+        with raises(ValueError, match="rgrid must be regular"):
+            cfsem.flux_solver((bad_r, zgrid))
+    zgrid[7] += 1e-3
     with raises(ValueError, match="zgrid must be regular"):
-        cfsem.flux_solver((np.linspace(0.6, 1.4, 17), irregular_zgrid))
+        cfsem.flux_solver((rgrid, zgrid))
 
 
 def test_flux_solver_rejects_grids_too_short_for_order4_gs_stencil():
@@ -183,24 +182,13 @@ def test_flux_solver_rejects_source_current_on_boundary():
         cfsem.solve_flux_axisymmetric((rgrid, zgrid), (rmesh, zmesh), current_density)
 
 
-def test_flux_solver_rejects_default_meshgrid_layout_when_unambiguous():
-    rgrid = np.linspace(0.6, 1.4, 17)
-    zgrid = np.linspace(-0.4, 0.4, 19)
-    rmesh, zmesh = np.meshgrid(rgrid, zgrid)
-    current_density = np.zeros_like(rmesh)
-
-    with raises(ValueError, match="transposed|indexing='ij'"):
-        cfsem.solve_flux_axisymmetric((rgrid, zgrid), (rmesh, zmesh), current_density)
-
-
-def test_flux_solver_rejects_default_meshgrid_layout_for_square_grids():
-    rgrid = np.linspace(0.6, 1.4, 17)
-    zgrid = np.linspace(-0.4, 0.4, 17)
-    rmesh, zmesh = np.meshgrid(rgrid, zgrid)
-    current_density = np.zeros_like(rmesh)
-
-    with raises(ValueError, match="consistent with grids|indexing='ij'"):
-        cfsem.solve_flux_axisymmetric((rgrid, zgrid), (rmesh, zmesh), current_density)
+def test_flux_solver_rejects_default_meshgrid_layout():
+    # Rectangular grids expose the transpose by shape. Square grids require the axis check.
+    for nz, error in ((19, "must all have shape"), (17, "consistent with grids")):
+        grids = np.linspace(0.6, 1.4, 17), np.linspace(-0.4, 0.4, nz)
+        meshes = np.meshgrid(*grids)
+        with raises(ValueError, match=error):
+            cfsem.solve_flux_axisymmetric(grids, meshes, np.zeros_like(meshes[0]))
 
 
 def test_flux_solver_rejects_mesh_shape_and_axis_content_mismatches():

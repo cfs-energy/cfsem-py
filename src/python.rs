@@ -34,6 +34,20 @@ impl From<PyInteropError> for PyErr {
     }
 }
 
+fn dimension_error(msg: impl ToString) -> PyErr {
+    DimensionalityError::new_err(msg.to_string())
+}
+
+macro_rules! output_len {
+    ($rows:expr, $cols:expr, $name:literal) => {
+        $rows
+            .checked_mul($cols)
+            .ok_or(PyInteropError::DimensionalityError {
+                msg: concat!($name, " size overflow").to_string(),
+            })
+    };
+}
+
 /// Borrow supplied wire radii, or allocate one zero radius per source for `None`.
 fn read_wire_radius<'a>(
     wire_radius: Option<&'a PyReadonlyArray1<'_, f64>>,
@@ -2588,11 +2602,11 @@ fn filament_helix_path(
     ),
 ) -> PyResult<()> {
     // Unpack
-    _3tup_slice_ro!(path);
+    slice_triples!(path);
     _3tup_slice_mut!(out);
 
     // Calculate
-    match mesh::filament_helix_path(
+    mesh::filament_helix_path(
         path,
         [
             helix_start_offset.0,
@@ -2602,13 +2616,8 @@ fn filament_helix_path(
         twist_pitch,
         angle_offset,
         out,
-    ) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    )
+    .map_err(dimension_error)?;
 
     Ok(())
 }
@@ -2628,17 +2637,11 @@ fn rotate_filaments_about_path(
     ),
 ) -> PyResult<()> {
     // Unpack
-    _3tup_slice_ro!(path);
+    slice_triples!(path);
     _3tup_slice_mut!(out);
 
     // Calculate
-    match mesh::rotate_filaments_about_path(path, angle_offset, out) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    mesh::rotate_filaments_about_path(path, angle_offset, out).map_err(dimension_error)?;
 
     Ok(())
 }
@@ -2656,10 +2659,8 @@ fn flux_circular_filament(
 ) -> PyResult<Py<PyArray1<f64>>> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    let rzifil = (rfil, zfil, current);
-    _3tup_slice_ro!(rzifil);
-    let obs = (rprime, zprime);
-    _2tup_slice_ro!(obs);
+    let rzifil = slices!(rfil, zfil, current);
+    let obs = slices!(rprime, zprime);
 
     let wire_radius = read_wire_radius(wire_radius.as_ref(), rzifil.0.len())?;
     let wire_radius = wire_radius.as_ref();
@@ -2674,18 +2675,9 @@ fn flux_circular_filament(
     };
 
     // Do calculations
-    match func(rzifil, wire_radius, obs, &mut psi[..]) {
-        Ok(_) => {}
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    func(rzifil, wire_radius, obs, &mut psi[..]).map_err(dimension_error)?;
 
-    // Acquire global interpreter lock, which will be released when it goes out of scope
-    Python::attach(|py| {
-        Ok(PyArray1::from_vec(py, psi).unbind()) // Make PyObject
-    })
+    Ok(py_arrays!(psi))
 }
 
 /// Python bindings for cfsemrs::physics::circular_filament::vector_potential_circular_filament
@@ -2701,10 +2693,8 @@ fn vector_potential_circular_filament(
 ) -> PyResult<Py<PyArray1<f64>>> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    let rzifil = (rfil, zfil, current);
-    _3tup_slice_ro!(rzifil);
-    let obs = (rprime, zprime);
-    _2tup_slice_ro!(obs);
+    let rzifil = slices!(rfil, zfil, current);
+    let obs = slices!(rprime, zprime);
 
     let wire_radius = read_wire_radius(wire_radius.as_ref(), rzifil.0.len())?;
     let wire_radius = wire_radius.as_ref();
@@ -2719,18 +2709,9 @@ fn vector_potential_circular_filament(
     };
 
     // Do calculations
-    match func(rzifil, wire_radius, obs, &mut out[..]) {
-        Ok(_) => {}
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    func(rzifil, wire_radius, obs, &mut out[..]).map_err(dimension_error)?;
 
-    // Acquire global interpreter lock, which will be released when it goes out of scope
-    Python::attach(|py| {
-        Ok(PyArray1::from_vec(py, out).unbind()) // Make PyObject
-    })
+    Ok(py_arrays!(out))
 }
 
 /// Python bindings for cfsemrs::physics::flux_density_circular_filament
@@ -2746,10 +2727,8 @@ fn flux_density_circular_filament(
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    let rzifil = (rfil, zfil, current);
-    _3tup_slice_ro!(rzifil);
-    let obs = (rprime, zprime);
-    _2tup_slice_ro!(obs);
+    let rzifil = slices!(rfil, zfil, current);
+    let obs = slices!(rprime, zprime);
 
     let wire_radius = read_wire_radius(wire_radius.as_ref(), rzifil.0.len())?;
     let wire_radius = wire_radius.as_ref();
@@ -2765,13 +2744,7 @@ fn flux_density_circular_filament(
     };
 
     // Do calculations
-    match func(rzifil, wire_radius, obs, (&mut br, &mut bz)) {
-        Ok(_) => {}
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    func(rzifil, wire_radius, obs, (&mut br, &mut bz)).map_err(dimension_error)?;
 
     // Acquire global interpreter lock, which will be released when it goes out of scope
     Python::attach(|py| {
@@ -2806,11 +2779,8 @@ fn flux_density_linear_filament(
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    _3tup_slice_ro!(xyzp);
-    _3tup_slice_ro!(xyzfil);
-    _3tup_slice_ro!(dlxyzfil);
-    let ifil = ifil.as_slice()?;
-    let wire_radius = wire_radius.as_slice()?;
+    slice_triples!(xyzp, xyzfil, dlxyzfil);
+    let (ifil, wire_radius) = slices!(ifil, wire_radius);
 
     // Do calculations
     let n = xyzp.0.len();
@@ -2820,22 +2790,17 @@ fn flux_density_linear_filament(
         true => physics::linear_filament::flux_density_linear_filament_par,
         false => physics::linear_filament::flux_density_linear_filament,
     };
-    match func(
+    func(
         xyzp,
         xyzfil,
         dlxyzfil,
         ifil,
         wire_radius,
         (&mut bx, &mut by, &mut bz),
-    ) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((bx, f64), (by, f64), (bz, f64))
+    Ok(py_arrays!(bx, by, bz))
 }
 
 /// Python bindings for cfsemrs::physics::linear_filament::flux_density_linear_filament_matrix
@@ -2860,11 +2825,8 @@ fn flux_density_linear_filament_matrix(
     wire_radius: PyReadonlyArray1<f64>, // [m] filament radius
     par: bool,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    _3tup_slice_ro!(xyzp);
-    _3tup_slice_ro!(xyzfil);
-    _3tup_slice_ro!(dlxyzfil);
-    let ifil = ifil.as_slice()?;
-    let wire_radius = wire_radius.as_slice()?;
+    slice_triples!(xyzp, xyzfil, dlxyzfil);
+    let (ifil, wire_radius) = slices!(ifil, wire_radius);
 
     let nout = xyzp.0.len().checked_mul(xyzfil.0.len()).ok_or_else(|| {
         PyInteropError::DimensionalityError {
@@ -2877,22 +2839,17 @@ fn flux_density_linear_filament_matrix(
         true => physics::linear_filament::flux_density_linear_filament_matrix_par,
         false => physics::linear_filament::flux_density_linear_filament_matrix,
     };
-    match func(
+    func(
         xyzp,
         xyzfil,
         dlxyzfil,
         ifil,
         wire_radius,
         (&mut bx, &mut by, &mut bz),
-    ) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((bx, f64), (by, f64), (bz, f64))
+    Ok(py_arrays!(bx, by, bz))
 }
 
 /// Python bindings for cfsemrs::physics::point_source::segment::flux_density_point_segment
@@ -2916,9 +2873,7 @@ fn flux_density_point_segment(
     ifil: PyReadonlyArray1<f64>, // [A] filament current
     par: bool,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    _3tup_slice_ro!(xyzp);
-    _3tup_slice_ro!(xyzfil);
-    _3tup_slice_ro!(dlxyzfil);
+    slice_triples!(xyzp, xyzfil, dlxyzfil);
     let ifil = ifil.as_slice()?;
 
     let n = xyzp.0.len();
@@ -2928,15 +2883,9 @@ fn flux_density_point_segment(
         true => physics::point_source::segment::flux_density_point_segment_par,
         false => physics::point_source::segment::flux_density_point_segment,
     };
-    match func(xyzp, xyzfil, dlxyzfil, ifil, (&mut bx, &mut by, &mut bz)) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    func(xyzp, xyzfil, dlxyzfil, ifil, (&mut bx, &mut by, &mut bz)).map_err(dimension_error)?;
 
-    _3tup_ret!((bx, f64), (by, f64), (bz, f64))
+    Ok(py_arrays!(bx, by, bz))
 }
 
 /// Python bindings for cfsemrs::physics::linear_filament::vector_potential_linear_filament
@@ -2963,11 +2912,8 @@ fn vector_potential_linear_filament(
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    _3tup_slice_ro!(xyzp);
-    _3tup_slice_ro!(xyzfil);
-    _3tup_slice_ro!(dlxyzfil);
-    let ifil = ifil.as_slice()?;
-    let wire_radius = wire_radius.as_slice()?;
+    slice_triples!(xyzp, xyzfil, dlxyzfil);
+    let (ifil, wire_radius) = slices!(ifil, wire_radius);
 
     // Do calculations
     let n = xyzp.0.len();
@@ -2977,22 +2923,17 @@ fn vector_potential_linear_filament(
         true => physics::linear_filament::vector_potential_linear_filament_par,
         false => physics::linear_filament::vector_potential_linear_filament,
     };
-    match func(
+    func(
         xyzp,
         xyzfil,
         dlxyzfil,
         ifil,
         wire_radius,
         (&mut outx, &mut outy, &mut outz),
-    ) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((outx, f64), (outy, f64), (outz, f64))
+    Ok(py_arrays!(outx, outy, outz))
 }
 
 /// Python bindings for cfsemrs::physics::linear_filament::vector_potential_linear_filament_matrix
@@ -3017,11 +2958,8 @@ fn vector_potential_linear_filament_matrix(
     wire_radius: PyReadonlyArray1<f64>, // [m] filament radius
     par: bool,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    _3tup_slice_ro!(xyzp);
-    _3tup_slice_ro!(xyzfil);
-    _3tup_slice_ro!(dlxyzfil);
-    let ifil = ifil.as_slice()?;
-    let wire_radius = wire_radius.as_slice()?;
+    slice_triples!(xyzp, xyzfil, dlxyzfil);
+    let (ifil, wire_radius) = slices!(ifil, wire_radius);
 
     let nout = xyzp.0.len().checked_mul(xyzfil.0.len()).ok_or_else(|| {
         PyInteropError::DimensionalityError {
@@ -3034,22 +2972,17 @@ fn vector_potential_linear_filament_matrix(
         true => physics::linear_filament::vector_potential_linear_filament_matrix_par,
         false => physics::linear_filament::vector_potential_linear_filament_matrix,
     };
-    match func(
+    func(
         xyzp,
         xyzfil,
         dlxyzfil,
         ifil,
         wire_radius,
         (&mut outx, &mut outy, &mut outz),
-    ) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((outx, f64), (outy, f64), (outz, f64))
+    Ok(py_arrays!(outx, outy, outz))
 }
 
 /// Python bindings for cfsemrs::physics::point_source::segment::vector_potential_point_segment
@@ -3073,9 +3006,7 @@ fn vector_potential_point_segment(
     ifil: PyReadonlyArray1<f64>, // [A] filament current
     par: bool,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    _3tup_slice_ro!(xyzp);
-    _3tup_slice_ro!(xyzfil);
-    _3tup_slice_ro!(dlxyzfil);
+    slice_triples!(xyzp, xyzfil, dlxyzfil);
     let ifil = ifil.as_slice()?;
 
     let n = xyzp.0.len();
@@ -3085,21 +3016,16 @@ fn vector_potential_point_segment(
         true => physics::point_source::segment::vector_potential_point_segment_par,
         false => physics::point_source::segment::vector_potential_point_segment,
     };
-    match func(
+    func(
         xyzp,
         xyzfil,
         dlxyzfil,
         ifil,
         (&mut outx, &mut outy, &mut outz),
-    ) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((outx, f64), (outy, f64), (outz, f64))
+    Ok(py_arrays!(outx, outy, outz))
 }
 
 #[pyfunction(signature = (xyzfil0, dlxyzfil0, xyzfil1, dlxyzfil1, wire_radius))]
@@ -3128,26 +3054,18 @@ fn inductance_piecewise_linear_filaments(
 ) -> PyResult<f64> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    _3tup_slice_ro!(xyzfil0);
-    _3tup_slice_ro!(dlxyzfil0);
-    _3tup_slice_ro!(xyzfil1);
-    _3tup_slice_ro!(dlxyzfil1);
+    slice_triples!(xyzfil0, dlxyzfil0, xyzfil1, dlxyzfil1);
     let wire_radius = wire_radius.as_slice()?;
 
     // Do calculations
-    let inductance = match physics::linear_filament::inductance_piecewise_linear_filaments(
+    let inductance = physics::linear_filament::inductance_piecewise_linear_filaments(
         xyzfil0,
         dlxyzfil0,
         xyzfil1,
         dlxyzfil1,
         wire_radius,
-    ) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    )
+    .map_err(dimension_error)?;
 
     Ok(inductance)
 }
@@ -3177,28 +3095,20 @@ fn inductance_linear_filaments(
     ), // [m] source filament length delta
     wire_radius_src: PyReadonlyArray1<f64>, // [m] source filament radius
 ) -> PyResult<Py<PyArray1<f64>>> {
-    _3tup_slice_ro!(xyzfil_tgt);
-    _3tup_slice_ro!(dlxyzfil_tgt);
-    _3tup_slice_ro!(xyzfil_src);
-    _3tup_slice_ro!(dlxyzfil_src);
+    slice_triples!(xyzfil_tgt, dlxyzfil_tgt, xyzfil_src, dlxyzfil_src);
     let wire_radius_src = wire_radius_src.as_slice()?;
 
     let ntgt = xyzfil_tgt.0.len();
     let mut out = vec![0.0; ntgt];
-    match physics::linear_filament::inductance_linear_filaments(
+    physics::linear_filament::inductance_linear_filaments(
         xyzfil_tgt,
         dlxyzfil_tgt,
         xyzfil_src,
         dlxyzfil_src,
         wire_radius_src,
         &mut out,
-    ) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    )
+    .map_err(dimension_error)?;
 
     Ok(PyArray1::from_vec(py, out).unbind())
 }
@@ -3229,10 +3139,7 @@ fn inductance_linear_filaments_matrix(
     wire_radius_src: PyReadonlyArray1<f64>, // [m] source filament radius
     par: bool,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    _3tup_slice_ro!(xyzfil_tgt);
-    _3tup_slice_ro!(dlxyzfil_tgt);
-    _3tup_slice_ro!(xyzfil_src);
-    _3tup_slice_ro!(dlxyzfil_src);
+    slice_triples!(xyzfil_tgt, dlxyzfil_tgt, xyzfil_src, dlxyzfil_src);
     let wire_radius_src = wire_radius_src.as_slice()?;
 
     let nout = xyzfil_tgt
@@ -3247,20 +3154,15 @@ fn inductance_linear_filaments_matrix(
         true => physics::linear_filament::inductance_linear_filaments_matrix_par,
         false => physics::linear_filament::inductance_linear_filaments_matrix,
     };
-    match func(
+    func(
         xyzfil_tgt,
         dlxyzfil_tgt,
         xyzfil_src,
         dlxyzfil_src,
         wire_radius_src,
         &mut out,
-    ) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    )
+    .map_err(dimension_error)?;
 
     Ok(PyArray1::from_vec(py, out).unbind())
 }
@@ -3293,10 +3195,7 @@ fn inductance_linear_filaments_sparse_csc(
     column_pointers: PyReadonlyArray1<u64>,
     par: bool,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    _3tup_slice_ro!(xyzfil_tgt);
-    _3tup_slice_ro!(dlxyzfil_tgt);
-    _3tup_slice_ro!(xyzfil_src);
-    _3tup_slice_ro!(dlxyzfil_src);
+    slice_triples!(xyzfil_tgt, dlxyzfil_tgt, xyzfil_src, dlxyzfil_src);
     let wire_radius_src = wire_radius_src.as_slice()?;
     let row_indices = read_usize_indices("row_indices", row_indices)?;
     let column_pointers = read_usize_indices("column_pointers", column_pointers)?;
@@ -3330,13 +3229,12 @@ fn gs_operator_order2(
     zs: PyReadonlyArray1<f64>,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<usize>>, Py<PyArray1<usize>>)> {
     // Process inputs
-    let rs = rs.as_slice()?;
-    let zs = zs.as_slice()?;
+    let (rs, zs) = slices!(rs, zs);
 
     // Do calculations
     let (vals, rows, cols) = physics::gradshafranov::gs_operator_order2(rs, zs);
 
-    _3tup_ret!((vals, f64), (rows, usize), (cols, usize))
+    Ok(py_arrays!(vals, rows, cols))
 }
 
 /// Python bindings for cfsemrs::physics::gradshafranov::gs_operator_order4
@@ -3346,13 +3244,12 @@ fn gs_operator_order4(
     zs: PyReadonlyArray1<f64>,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<usize>>, Py<PyArray1<usize>>)> {
     // Process inputs
-    let rs = rs.as_slice()?;
-    let zs = zs.as_slice()?;
+    let (rs, zs) = slices!(rs, zs);
 
     // Do calculations
     let (vals, rows, cols) = physics::gradshafranov::gs_operator_order4(rs, zs);
 
-    _3tup_ret!((vals, f64), (rows, usize), (cols, usize))
+    Ok(py_arrays!(vals, rows, cols))
 }
 
 /// Python bindings for cfsemrs::math::ellipe
@@ -3576,13 +3473,11 @@ fn flux_density_circular_filament_cartesian(
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    let rfil = rfil.as_slice()?;
-    let current = current.as_slice()?;
-    _3tup_slice_ro!(loc);
-    _3tup_slice_ro!(normal);
+    let (rfil, current) = slices!(rfil, current);
+    slice_triples!(loc, normal);
     let wire_radius = read_wire_radius(wire_radius.as_ref(), current.len())?;
     let wire_radius = wire_radius.as_ref();
-    _3tup_slice_ro!(xyzobs);
+    slice_triples!(xyzobs);
 
     // Initialize output
     let n = xyzobs.0.len();
@@ -3595,22 +3490,17 @@ fn flux_density_circular_filament_cartesian(
     };
 
     // Do calculations
-    match func(
+    func(
         (rfil, current),
         loc,
         normal,
         wire_radius,
         xyzobs,
         (&mut bx, &mut by, &mut bz),
-    ) {
-        Ok(_) => {}
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((bx, f64), (by, f64), (bz, f64))
+    Ok(py_arrays!(bx, by, bz))
 }
 
 /// Python bindings for cfsemrs::physics::vector_potential_circular_filament_cartesian
@@ -3638,13 +3528,11 @@ fn vector_potential_circular_filament_cartesian(
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    let rfil = rfil.as_slice()?;
-    let current = current.as_slice()?;
-    _3tup_slice_ro!(loc);
-    _3tup_slice_ro!(normal);
+    let (rfil, current) = slices!(rfil, current);
+    slice_triples!(loc, normal);
     let wire_radius = read_wire_radius(wire_radius.as_ref(), current.len())?;
     let wire_radius = wire_radius.as_ref();
-    _3tup_slice_ro!(xyzobs);
+    slice_triples!(xyzobs);
 
     // Initialize output
     let n = xyzobs.0.len();
@@ -3657,22 +3545,17 @@ fn vector_potential_circular_filament_cartesian(
     };
 
     // Do calculations
-    match func(
+    func(
         (rfil, current),
         loc,
         normal,
         wire_radius,
         xyzobs,
         (&mut ax, &mut ay, &mut az),
-    ) {
-        Ok(_) => {}
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((ax, f64), (ay, f64), (az, f64))
+    Ok(py_arrays!(ax, ay, az))
 }
 
 /// Python bindings for cfsemrs::physics::mutual_inductance_circular_to_linear
@@ -3695,10 +3578,8 @@ fn mutual_inductance_circular_to_linear(
 ) -> PyResult<f64> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    let rznfil = (rfil, zfil, nfil);
-    _3tup_slice_ro!(rznfil);
-    _3tup_slice_ro!(xyzfil);
-    _3tup_slice_ro!(dlxyzfil);
+    let rznfil = slices!(rfil, zfil, nfil);
+    slice_triples!(xyzfil, dlxyzfil);
 
     // Select variant
     let func = match par {
@@ -3707,13 +3588,7 @@ fn mutual_inductance_circular_to_linear(
     };
 
     // Do calculations
-    let m = match func(rznfil, xyzfil, dlxyzfil) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    let m = func(rznfil, xyzfil, dlxyzfil).map_err(dimension_error)?;
 
     Ok(m)
 }
@@ -3741,9 +3616,7 @@ fn flux_density_dipole(
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    _3tup_slice_ro!(loc);
-    _3tup_slice_ro!(moment);
-    _3tup_slice_ro!(obs);
+    slice_triples!(loc, moment, obs);
 
     // Do calculations
     let n = obs.0.len();
@@ -3753,21 +3626,16 @@ fn flux_density_dipole(
         true => physics::point_source::flux_density_dipole_par,
         false => physics::point_source::flux_density_dipole,
     };
-    match func(
+    func(
         loc,
         moment,
         outer_radius.as_slice()?,
         obs,
         (&mut outx, &mut outy, &mut outz),
-    ) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((outx, f64), (outy, f64), (outz, f64))
+    Ok(py_arrays!(outx, outy, outz))
 }
 
 /// Python bindings for cfsemrs::physics::point_source::vector_potential_dipole
@@ -3793,9 +3661,7 @@ fn vector_potential_dipole(
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    _3tup_slice_ro!(loc);
-    _3tup_slice_ro!(moment);
-    _3tup_slice_ro!(obs);
+    slice_triples!(loc, moment, obs);
 
     // Do calculations
     let n = obs.0.len();
@@ -3805,21 +3671,16 @@ fn vector_potential_dipole(
         true => physics::point_source::vector_potential_dipole_par,
         false => physics::point_source::vector_potential_dipole,
     };
-    match func(
+    func(
         loc,
         moment,
         outer_radius.as_slice()?,
         obs,
         (&mut outx, &mut outy, &mut outz),
-    ) {
-        Ok(x) => x,
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((outx, f64), (outy, f64), (outz, f64))
+    Ok(py_arrays!(outx, outy, outz))
 }
 
 /// Python bindings for cfsemrs::physics::body_force_density_circular_filament_cartesian
@@ -3852,14 +3713,11 @@ fn body_force_density_circular_filament_cartesian(
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    let rfil = rfil.as_slice()?;
-    let current = current.as_slice()?;
-    _3tup_slice_ro!(loc);
-    _3tup_slice_ro!(normal);
+    let (rfil, current) = slices!(rfil, current);
+    slice_triples!(loc, normal);
     let wire_radius = read_wire_radius(wire_radius.as_ref(), current.len())?;
     let wire_radius = wire_radius.as_ref();
-    _3tup_slice_ro!(obs);
-    _3tup_slice_ro!(j);
+    slice_triples!(obs, j);
 
     // Select variant
     let func = match par {
@@ -3872,15 +3730,9 @@ fn body_force_density_circular_filament_cartesian(
     let (mut outx, mut outy, mut outz) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
     let out = (&mut outx[..], &mut outy[..], &mut outz[..]);
 
-    match func((rfil, current), loc, normal, wire_radius, obs, j, out) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    func((rfil, current), loc, normal, wire_radius, obs, j, out).map_err(dimension_error)?;
 
-    _3tup_ret!((outx, f64), (outy, f64), (outz, f64))
+    Ok(py_arrays!(outx, outy, outz))
 }
 
 /// Python bindings for cfsemrs::physics::body_force_density_linear_filament
@@ -3913,11 +3765,9 @@ fn body_force_density_linear_filament(
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
     // Get references to contiguous data as slice
     // or error if data is not contiguous
-    _3tup_slice_ro!(xyzfil);
-    _3tup_slice_ro!(dlxyzfil);
+    slice_triples!(xyzfil, dlxyzfil);
     let ifil = ifil.as_slice()?;
-    _3tup_slice_ro!(obs);
-    _3tup_slice_ro!(j);
+    slice_triples!(obs, j);
     let wire_radius = wire_radius.as_slice()?;
 
     // Select variant
@@ -3931,15 +3781,9 @@ fn body_force_density_linear_filament(
     let (mut outx, mut outy, mut outz) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
     let out = (&mut outx[..], &mut outy[..], &mut outz[..]);
 
-    match func(xyzfil, dlxyzfil, ifil, wire_radius, obs, j, out) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    };
+    func(xyzfil, dlxyzfil, ifil, wire_radius, obs, j, out).map_err(dimension_error)?;
 
-    _3tup_ret!((outx, f64), (outy, f64), (outz, f64))
+    Ok(py_arrays!(outx, outy, outz))
 }
 
 fn triangle_mesh_view<'a>(
@@ -3994,20 +3838,15 @@ fn flux_density_triangle_mesh(
         true => physics::boundary_element::flux_density_triangle_mesh_par,
         false => physics::boundary_element::flux_density_triangle_mesh,
     };
-    match func(
+    func(
         (&obs.0, &obs.1, &obs.2),
         &mesh,
         s,
         (&mut bx, &mut by, &mut bz),
-    ) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((bx, f64), (by, f64), (bz, f64))
+    Ok(py_arrays!(bx, by, bz))
 }
 
 #[pyfunction(signature = (obs, nodes, triangles, s, par=true))]
@@ -4031,20 +3870,15 @@ fn vector_potential_triangle_mesh(
         true => physics::boundary_element::vector_potential_triangle_mesh_par,
         false => physics::boundary_element::vector_potential_triangle_mesh,
     };
-    match func(
+    func(
         (&obs.0, &obs.1, &obs.2),
         &mesh,
         s,
         (&mut ax, &mut ay, &mut az),
-    ) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((ax, f64), (ay, f64), (az, f64))
+    Ok(py_arrays!(ax, ay, az))
 }
 
 #[pyfunction(signature = (obs, nodes, triangles, par=true))]
@@ -4059,28 +3893,16 @@ fn flux_density_triangle_mesh_mapping(
     let triangles = split_triangle_index_array2("triangles", triangles)?;
     let mesh = triangle_mesh_view(&nodes, &triangles)?;
 
-    let nout =
-        obs.0
-            .len()
-            .checked_mul(mesh.nnode())
-            .ok_or(PyInteropError::DimensionalityError {
-                msg: "Flux-density mapping size overflow".to_string(),
-            })?;
+    let nout = output_len!(obs.0.len(), mesh.nnode(), "Flux-density mapping")?;
     let (mut bx, mut by, mut bz) = (vec![0.0; nout], vec![0.0; nout], vec![0.0; nout]);
 
     let func = match par {
         true => physics::boundary_element::flux_density_triangle_mesh_mapping_par,
         false => physics::boundary_element::flux_density_triangle_mesh_mapping,
     };
-    match func((&obs.0, &obs.1, &obs.2), &mesh, (&mut bx, &mut by, &mut bz)) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    func((&obs.0, &obs.1, &obs.2), &mesh, (&mut bx, &mut by, &mut bz)).map_err(dimension_error)?;
 
-    _3tup_ret!((bx, f64), (by, f64), (bz, f64))
+    Ok(py_arrays!(bx, by, bz))
 }
 
 #[pyfunction(signature = (obs, nodes, triangles, par=true))]
@@ -4095,28 +3917,16 @@ fn vector_potential_triangle_mesh_mapping(
     let triangles = split_triangle_index_array2("triangles", triangles)?;
     let mesh = triangle_mesh_view(&nodes, &triangles)?;
 
-    let nout =
-        obs.0
-            .len()
-            .checked_mul(mesh.nnode())
-            .ok_or(PyInteropError::DimensionalityError {
-                msg: "Vector-potential mapping size overflow".to_string(),
-            })?;
+    let nout = output_len!(obs.0.len(), mesh.nnode(), "Vector-potential mapping")?;
     let (mut ax, mut ay, mut az) = (vec![0.0; nout], vec![0.0; nout], vec![0.0; nout]);
 
     let func = match par {
         true => physics::boundary_element::vector_potential_triangle_mesh_mapping_par,
         false => physics::boundary_element::vector_potential_triangle_mesh_mapping,
     };
-    match func((&obs.0, &obs.1, &obs.2), &mesh, (&mut ax, &mut ay, &mut az)) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    func((&obs.0, &obs.1, &obs.2), &mesh, (&mut ax, &mut ay, &mut az)).map_err(dimension_error)?;
 
-    _3tup_ret!((ax, f64), (ay, f64), (az, f64))
+    Ok(py_arrays!(ax, ay, az))
 }
 
 #[pyfunction]
@@ -4133,19 +3943,10 @@ fn triangle_mesh_current_density(
     let ntri = mesh.len();
     let (mut jx, mut jy, mut jz) = (vec![0.0; ntri], vec![0.0; ntri], vec![0.0; ntri]);
 
-    match physics::boundary_element::triangle_mesh_current_density(
-        &mesh,
-        s,
-        (&mut jx, &mut jy, &mut jz),
-    ) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    physics::boundary_element::triangle_mesh_current_density(&mesh, s, (&mut jx, &mut jy, &mut jz))
+        .map_err(dimension_error)?;
 
-    _3tup_ret!((jx, f64), (jy, f64), (jz, f64))
+    Ok(py_arrays!(jx, jy, jz))
 }
 
 #[pyfunction(signature = (nodes, triangles, quad="dunavant3"))]
@@ -4175,28 +3976,16 @@ fn triangle_mesh_quadrature_points(
         vec![0.0; nout],
     );
 
-    match physics::boundary_element::triangle_mesh_quadrature_points(
+    physics::boundary_element::triangle_mesh_quadrature_points(
         &mesh,
         quad,
         (&mut xq, &mut yq, &mut zq),
         &mut wq,
-    ) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    )
+    .map_err(dimension_error)?;
 
-    Python::attach(|py| {
-        Ok((
-            PyArray1::from_vec(py, xq).unbind(),
-            PyArray1::from_vec(py, yq).unbind(),
-            PyArray1::from_vec(py, zq).unbind(),
-            PyArray1::from_vec(py, wq).unbind(),
-            nqp,
-        ))
-    })
+    let (xq, yq, zq, wq) = py_arrays!(xq, yq, zq, wq);
+    Ok((xq, yq, zq, wq, nqp))
 }
 
 #[pyfunction(signature = (nodes, triangles, par=true, quad="dunavant3"))]
@@ -4212,26 +4001,16 @@ fn triangle_mesh_inductance_matrix(
     let quad = parse_triangle_quadrature(&quad)?;
 
     let nnode = mesh.nnode();
-    let nout = nnode
-        .checked_mul(nnode)
-        .ok_or(PyInteropError::DimensionalityError {
-            msg: "Inductance matrix size overflow".to_string(),
-        })?;
+    let nout = output_len!(nnode, nnode, "Inductance matrix")?;
     let mut out = vec![0.0; nout];
 
     let func = match par {
         true => physics::boundary_element::triangle_mesh_inductance_matrix_par,
         false => physics::boundary_element::triangle_mesh_inductance_matrix,
     };
-    match func(&mesh, quad, &mut out) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    func(&mesh, quad, &mut out).map_err(dimension_error)?;
 
-    Python::attach(|py| Ok(PyArray1::from_vec(py, out).unbind()))
+    Ok(py_arrays!(out))
 }
 
 #[pyfunction(signature = (xyzfil, dlxyzfil, wire_radius, nodes_tgt, triangles_tgt, par=true, quad="dunavant3"))]
@@ -4252,19 +4031,14 @@ fn triangle_mesh_inductance_mapping_from_linear_filaments(
     par: bool,
     quad: &str,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    _3tup_slice_ro!(xyzfil);
-    _3tup_slice_ro!(dlxyzfil);
+    slice_triples!(xyzfil, dlxyzfil);
     let wire_radius = wire_radius.as_slice()?;
     let nodes_tgt = split_xyz_array2("nodes_tgt", nodes_tgt)?;
     let triangles_tgt = split_triangle_index_array2("triangles_tgt", triangles_tgt)?;
     let mesh_tgt = triangle_mesh_view(&nodes_tgt, &triangles_tgt)?;
     let quad = parse_triangle_quadrature(&quad)?;
 
-    let nout = mesh_tgt.nnode().checked_mul(xyzfil.0.len()).ok_or(
-        PyInteropError::DimensionalityError {
-            msg: "Inductance mapping size overflow".to_string(),
-        },
-    )?;
+    let nout = output_len!(mesh_tgt.nnode(), xyzfil.0.len(), "Inductance mapping")?;
     let mut out = vec![0.0; nout];
 
     let func = match par {
@@ -4273,15 +4047,9 @@ fn triangle_mesh_inductance_mapping_from_linear_filaments(
         }
         false => physics::boundary_element::triangle_mesh_inductance_mapping_from_linear_filaments,
     };
-    match func(xyzfil, dlxyzfil, wire_radius, &mesh_tgt, quad, &mut out) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    func(xyzfil, dlxyzfil, wire_radius, &mesh_tgt, quad, &mut out).map_err(dimension_error)?;
 
-    Python::attach(|py| Ok(PyArray1::from_vec(py, out).unbind()))
+    Ok(py_arrays!(out))
 }
 
 #[pyfunction(signature = (rfil, zfil, nodes_tgt, triangles_tgt, par=true, quad="dunavant3"))]
@@ -4293,20 +4061,13 @@ fn triangle_mesh_inductance_mapping_from_circular_filaments(
     par: bool,
     quad: &str,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    let rfil = rfil.as_slice()?;
-    let zfil = zfil.as_slice()?;
+    let (rfil, zfil) = slices!(rfil, zfil);
     let nodes_tgt = split_xyz_array2("nodes_tgt", nodes_tgt)?;
     let triangles_tgt = split_triangle_index_array2("triangles_tgt", triangles_tgt)?;
     let mesh_tgt = triangle_mesh_view(&nodes_tgt, &triangles_tgt)?;
     let quad = parse_triangle_quadrature(&quad)?;
 
-    let nout =
-        mesh_tgt
-            .nnode()
-            .checked_mul(rfil.len())
-            .ok_or(PyInteropError::DimensionalityError {
-                msg: "Inductance mapping size overflow".to_string(),
-            })?;
+    let nout = output_len!(mesh_tgt.nnode(), rfil.len(), "Inductance mapping")?;
     let mut out = vec![0.0; nout];
 
     let func = match par {
@@ -4317,15 +4078,9 @@ fn triangle_mesh_inductance_mapping_from_circular_filaments(
             physics::boundary_element::triangle_mesh_inductance_mapping_from_circular_filaments
         }
     };
-    match func(rfil, zfil, &mesh_tgt, quad, &mut out) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    func(rfil, zfil, &mesh_tgt, quad, &mut out).map_err(dimension_error)?;
 
-    Python::attach(|py| Ok(PyArray1::from_vec(py, out).unbind()))
+    Ok(py_arrays!(out))
 }
 
 #[pyfunction(signature = (loc, moment_dir, outer_radius, nodes_tgt, triangles_tgt, par=true, quad="dunavant3"))]
@@ -4346,36 +4101,23 @@ fn triangle_mesh_flux_linkage_mapping_from_dipoles(
     par: bool,
     quad: &str,
 ) -> PyResult<Py<PyArray1<f64>>> {
-    _3tup_slice_ro!(loc);
-    _3tup_slice_ro!(moment_dir);
+    slice_triples!(loc, moment_dir);
     let outer_radius = outer_radius.as_slice()?;
     let nodes_tgt = split_xyz_array2("nodes_tgt", nodes_tgt)?;
     let triangles_tgt = split_triangle_index_array2("triangles_tgt", triangles_tgt)?;
     let mesh_tgt = triangle_mesh_view(&nodes_tgt, &triangles_tgt)?;
     let quad = parse_triangle_quadrature(&quad)?;
 
-    let nout =
-        mesh_tgt
-            .nnode()
-            .checked_mul(loc.0.len())
-            .ok_or(PyInteropError::DimensionalityError {
-                msg: "Flux-linkage mapping size overflow".to_string(),
-            })?;
+    let nout = output_len!(mesh_tgt.nnode(), loc.0.len(), "Flux-linkage mapping")?;
     let mut out = vec![0.0; nout];
 
     let func = match par {
         true => physics::boundary_element::triangle_mesh_flux_linkage_mapping_from_dipoles_par,
         false => physics::boundary_element::triangle_mesh_flux_linkage_mapping_from_dipoles,
     };
-    match func(loc, moment_dir, outer_radius, &mesh_tgt, quad, &mut out) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    func(loc, moment_dir, outer_radius, &mesh_tgt, quad, &mut out).map_err(dimension_error)?;
 
-    Python::attach(|py| Ok(PyArray1::from_vec(py, out).unbind()))
+    Ok(py_arrays!(out))
 }
 
 #[pyfunction(signature = (nodes_src, triangles_src, nodes_tgt, triangles_tgt, s_tgt, par=true, quad="dunavant3"))]
@@ -4399,32 +4141,23 @@ fn triangle_mesh_force_mapping(
 
     let nnode_src = mesh_src.nnode();
     let ntri_tgt = mesh_tgt.len();
-    let nout = nnode_src
-        .checked_mul(ntri_tgt)
-        .ok_or(PyInteropError::DimensionalityError {
-            msg: "Force mapping size overflow".to_string(),
-        })?;
+    let nout = output_len!(nnode_src, ntri_tgt, "Force mapping")?;
     let (mut fx, mut fy, mut fz) = (vec![0.0; nout], vec![0.0; nout], vec![0.0; nout]);
 
     let func = match par {
         true => physics::boundary_element::triangle_mesh_force_mapping_par,
         false => physics::boundary_element::triangle_mesh_force_mapping,
     };
-    match func(
+    func(
         &mesh_src,
         &mesh_tgt,
         s_tgt,
         quad,
         (&mut fx, &mut fy, &mut fz),
-    ) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((fx, f64), (fy, f64), (fz, f64))
+    Ok(py_arrays!(fx, fy, fz))
 }
 
 #[pyfunction(signature = (nodes, triangles, s, par=true, quad="dunavant3"))]
@@ -4443,26 +4176,16 @@ fn triangle_mesh_self_force_mapping(
 
     let nnode = mesh.nnode();
     let ntri = mesh.len();
-    let nout = nnode
-        .checked_mul(ntri)
-        .ok_or(PyInteropError::DimensionalityError {
-            msg: "Force mapping size overflow".to_string(),
-        })?;
+    let nout = output_len!(nnode, ntri, "Force mapping")?;
     let (mut fx, mut fy, mut fz) = (vec![0.0; nout], vec![0.0; nout], vec![0.0; nout]);
 
     let func = match par {
         true => physics::boundary_element::triangle_mesh_self_force_mapping_par,
         false => physics::boundary_element::triangle_mesh_self_force_mapping,
     };
-    match func(&mesh, s, quad, (&mut fx, &mut fy, &mut fz)) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    func(&mesh, s, quad, (&mut fx, &mut fy, &mut fz)).map_err(dimension_error)?;
 
-    _3tup_ret!((fx, f64), (fy, f64), (fz, f64))
+    Ok(py_arrays!(fx, fy, fz))
 }
 
 #[pyfunction(signature = (xyzfil, dlxyzfil, wire_radius, nodes_tgt, triangles_tgt, s_tgt, par=true, quad="dunavant3"))]
@@ -4484,8 +4207,7 @@ fn triangle_mesh_force_mapping_from_linear_filaments(
     par: bool,
     quad: &str,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    _3tup_slice_ro!(xyzfil);
-    _3tup_slice_ro!(dlxyzfil);
+    slice_triples!(xyzfil, dlxyzfil);
     let wire_radius = wire_radius.as_slice()?;
     let nodes_tgt = split_xyz_array2("nodes_tgt", nodes_tgt)?;
     let triangles_tgt = split_triangle_index_array2("triangles_tgt", triangles_tgt)?;
@@ -4495,18 +4217,14 @@ fn triangle_mesh_force_mapping_from_linear_filaments(
 
     let nfil = xyzfil.0.len();
     let ntri_tgt = mesh_tgt.len();
-    let nout = nfil
-        .checked_mul(ntri_tgt)
-        .ok_or(PyInteropError::DimensionalityError {
-            msg: "Force mapping size overflow".to_string(),
-        })?;
+    let nout = output_len!(nfil, ntri_tgt, "Force mapping")?;
     let (mut fx, mut fy, mut fz) = (vec![0.0; nout], vec![0.0; nout], vec![0.0; nout]);
 
     let func = match par {
         true => physics::boundary_element::triangle_mesh_force_mapping_from_linear_filaments_par,
         false => physics::boundary_element::triangle_mesh_force_mapping_from_linear_filaments,
     };
-    match func(
+    func(
         xyzfil,
         dlxyzfil,
         wire_radius,
@@ -4514,15 +4232,10 @@ fn triangle_mesh_force_mapping_from_linear_filaments(
         s_tgt,
         quad,
         (&mut fx, &mut fy, &mut fz),
-    ) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((fx, f64), (fy, f64), (fz, f64))
+    Ok(py_arrays!(fx, fy, fz))
 }
 
 #[pyfunction(signature = (rfil, zfil, nodes_tgt, triangles_tgt, s_tgt, par=true, quad="dunavant3"))]
@@ -4535,8 +4248,7 @@ fn triangle_mesh_force_mapping_from_circular_filaments(
     par: bool,
     quad: &str,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    let rfil = rfil.as_slice()?;
-    let zfil = zfil.as_slice()?;
+    let (rfil, zfil) = slices!(rfil, zfil);
     let nodes_tgt = split_xyz_array2("nodes_tgt", nodes_tgt)?;
     let triangles_tgt = split_triangle_index_array2("triangles_tgt", triangles_tgt)?;
     let mesh_tgt = triangle_mesh_view(&nodes_tgt, &triangles_tgt)?;
@@ -4545,33 +4257,24 @@ fn triangle_mesh_force_mapping_from_circular_filaments(
 
     let nfil = rfil.len();
     let ntri_tgt = mesh_tgt.len();
-    let nout = nfil
-        .checked_mul(ntri_tgt)
-        .ok_or(PyInteropError::DimensionalityError {
-            msg: "Force mapping size overflow".to_string(),
-        })?;
+    let nout = output_len!(nfil, ntri_tgt, "Force mapping")?;
     let (mut fx, mut fy, mut fz) = (vec![0.0; nout], vec![0.0; nout], vec![0.0; nout]);
 
     let func = match par {
         true => physics::boundary_element::triangle_mesh_force_mapping_from_circular_filaments_par,
         false => physics::boundary_element::triangle_mesh_force_mapping_from_circular_filaments,
     };
-    match func(
+    func(
         rfil,
         zfil,
         &mesh_tgt,
         s_tgt,
         quad,
         (&mut fx, &mut fy, &mut fz),
-    ) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((fx, f64), (fy, f64), (fz, f64))
+    Ok(py_arrays!(fx, fy, fz))
 }
 
 #[pyfunction(signature = (loc, moment_dir, outer_radius, nodes_tgt, triangles_tgt, s_tgt, par=true, quad="dunavant3"))]
@@ -4593,8 +4296,7 @@ fn triangle_mesh_force_mapping_from_dipoles(
     par: bool,
     quad: &str,
 ) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
-    _3tup_slice_ro!(loc);
-    _3tup_slice_ro!(moment_dir);
+    slice_triples!(loc, moment_dir);
     let outer_radius = outer_radius.as_slice()?;
     let nodes_tgt = split_xyz_array2("nodes_tgt", nodes_tgt)?;
     let triangles_tgt = split_triangle_index_array2("triangles_tgt", triangles_tgt)?;
@@ -4604,18 +4306,14 @@ fn triangle_mesh_force_mapping_from_dipoles(
 
     let ndip = loc.0.len();
     let ntri_tgt = mesh_tgt.len();
-    let nout = ndip
-        .checked_mul(ntri_tgt)
-        .ok_or(PyInteropError::DimensionalityError {
-            msg: "Force mapping size overflow".to_string(),
-        })?;
+    let nout = output_len!(ndip, ntri_tgt, "Force mapping")?;
     let (mut fx, mut fy, mut fz) = (vec![0.0; nout], vec![0.0; nout], vec![0.0; nout]);
 
     let func = match par {
         true => physics::boundary_element::triangle_mesh_force_mapping_from_dipoles_par,
         false => physics::boundary_element::triangle_mesh_force_mapping_from_dipoles,
     };
-    match func(
+    func(
         loc,
         moment_dir,
         outer_radius,
@@ -4623,15 +4321,10 @@ fn triangle_mesh_force_mapping_from_dipoles(
         s_tgt,
         quad,
         (&mut fx, &mut fy, &mut fz),
-    ) {
-        Ok(_) => (),
-        Err(x) => {
-            let err: PyErr = PyInteropError::DimensionalityError { msg: x.to_string() }.into();
-            return Err(err);
-        }
-    }
+    )
+    .map_err(dimension_error)?;
 
-    _3tup_ret!((fx, f64), (fy, f64), (fz, f64))
+    Ok(py_arrays!(fx, fy, fz))
 }
 
 /// A Python module implemented in Rust. The name of this function must match
@@ -4639,224 +4332,112 @@ fn triangle_mesh_force_mapping_from_dipoles(
 /// import the module.
 #[pymodule]
 #[pyo3(name = "cfsem")]
-fn _cfsem<'py>(_py: Python, m: Bound<'py, PyModule>) -> PyResult<()> {
-    m.add("DimensionalityError", _py.get_type::<DimensionalityError>())?;
+fn _cfsem(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("DimensionalityError", py.get_type::<DimensionalityError>())?;
 
     // Circular filaments
-    m.add_function(wrap_pyfunction!(flux_circular_filament, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(flux_density_circular_filament, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(
+    add_functions!(
+        m,
+        flux_circular_filament,
+        flux_density_circular_filament,
         flux_density_circular_filament_cartesian,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         vector_potential_circular_filament,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         vector_potential_circular_filament_cartesian,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         mutual_inductance_circular_to_linear,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         body_force_density_circular_filament_cartesian,
-        m.clone()
-    )?)?;
+    );
 
     // Linear filaments
-    m.add_function(wrap_pyfunction!(flux_density_linear_filament, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(flux_density_triangle_mesh, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(flux_density_point_segment, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(triangle_mesh_current_density, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(
+    add_functions!(
+        m,
+        flux_density_linear_filament,
+        flux_density_triangle_mesh,
+        flux_density_point_segment,
+        triangle_mesh_current_density,
         triangle_mesh_quadrature_points,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(triangle_mesh_force_mapping, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(
+        triangle_mesh_force_mapping,
         triangle_mesh_self_force_mapping,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         triangle_mesh_force_mapping_from_linear_filaments,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         triangle_mesh_force_mapping_from_circular_filaments,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         triangle_mesh_force_mapping_from_dipoles,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         triangle_mesh_inductance_matrix,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         triangle_mesh_inductance_mapping_from_linear_filaments,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         triangle_mesh_inductance_mapping_from_circular_filaments,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         triangle_mesh_flux_linkage_mapping_from_dipoles,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         flux_density_linear_filament_matrix,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         vector_potential_linear_filament,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(vector_potential_triangle_mesh, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(
+        vector_potential_triangle_mesh,
         flux_density_triangle_mesh_mapping,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         vector_potential_triangle_mesh_mapping,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(vector_potential_point_segment, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(
+        vector_potential_point_segment,
         vector_potential_linear_filament_matrix,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         inductance_piecewise_linear_filaments,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(inductance_linear_filaments, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(
+        inductance_linear_filaments,
         inductance_linear_filaments_matrix,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         inductance_linear_filaments_sparse_csc,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         body_force_density_linear_filament,
-        m.clone()
-    )?)?;
+    );
 
     // Differential operators
-    m.add_function(wrap_pyfunction!(gs_operator_order2, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(gs_operator_order4, m.clone())?)?;
+    add_functions!(m, gs_operator_order2, gs_operator_order4);
 
     // Pure math
-    m.add_function(wrap_pyfunction!(ellipe, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(ellipk, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(hyp2f1, m.clone())?)?;
+    add_functions!(m, ellipe, ellipk, hyp2f1);
 
     // Filamentization and meshing
-    m.add_function(wrap_pyfunction!(filament_helix_path, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(rotate_filaments_about_path, m.clone())?)?;
+    add_functions!(m, filament_helix_path, rotate_filaments_about_path);
 
     // Point sources
-    m.add_function(wrap_pyfunction!(flux_density_dipole, m.clone())?)?;
-    m.add_function(wrap_pyfunction!(vector_potential_dipole, m.clone())?)?;
+    add_functions!(m, flux_density_dipole, vector_potential_dipole);
 
     // Hierarchical solvers
-    m.add_function(wrap_pyfunction!(
+    add_functions!(
+        m,
         flux_density_dipole_hierarchical,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         vector_potential_dipole_hierarchical,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         flux_density_linear_filament_hierarchical,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         vector_potential_linear_filament_hierarchical,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         flux_density_triangle_mesh_hierarchical,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         vector_potential_triangle_mesh_hierarchical,
-        m.clone()
-    )?)?;
+    );
     m.add_class::<SolveResult>()?;
     m.add_class::<HierarchicalDiagnostics>()?;
 
     // Solenoid stress FEM
     m.add_class::<SolenoidStress2dModelF64>()?;
-    m.add_function(wrap_pyfunction!(
+    add_functions!(
+        m,
         solenoid_stress_fem_assemble_model_2d_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_isotropic_axisymmetric_material_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_isotropic_plane_strain_material_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_isotropic_axisymmetric_thermal_material_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_isotropic_plane_strain_thermal_material_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_orthotropic_axisymmetric_thermal_material_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_cfsem_radial_material_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_infer_quad9_mesh_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_quad_mesh_query_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_quad_mesh_interpolation_operator_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_quad_mesh_strain_operator_f64,
-        m.clone()
-    )?)?;
-    m.add_function(wrap_pyfunction!(
         solenoid_stress_fem_quad_mesh_stress_operator_f64,
-        m.clone()
-    )?)?;
+    );
     Ok(())
 }
 
-/// Convert a 3-tuple of PyReadonlyArray to read-only slices, shadowing the original name
-macro_rules! _3tup_slice_ro {
-    ($x:ident) => {
-        let $x = ($x.0.as_slice()?, $x.1.as_slice()?, $x.2.as_slice()?);
+macro_rules! add_functions {
+    ($module:ident, $($function:ident),+ $(,)?) => {
+        $($module.add_function(wrap_pyfunction!($function, $module)?)?;)+
     };
 }
 
-/// Convert a 2-tuple of PyReadonlyArray to read-only slices, shadowing the original name
-macro_rules! _2tup_slice_ro {
-    ($x:ident) => {
-        let $x = ($x.0.as_slice()?, $x.1.as_slice()?);
+macro_rules! slices {
+    ($($array:expr),+ $(,)?) => {
+        ($($array.as_slice()?),+)
+    };
+}
+
+macro_rules! slice_triples {
+    ($($xyz:ident),+ $(,)?) => {
+        $(let $xyz = slices!($xyz.0, $xyz.1, $xyz.2);)+
     };
 }
 
@@ -4871,21 +4452,14 @@ macro_rules! _3tup_slice_mut {
     };
 }
 
-/// Assemble an Ok((x, y, z)) for 3 output arrays of potentially different types
-macro_rules! _3tup_ret {
-    (($x:ident, $xt:ty), ($y:ident, $yt:ty), ($z:ident, $zt:ty)) => {
-        // Acquire global interpreter lock, which will be released when it goes out of scope
-        Python::attach(|py| {
-            let $x: Py<PyArray1<$xt>> = PyArray1::from_vec(py, $x).unbind();
-            let $y: Py<PyArray1<$yt>> = PyArray1::from_vec(py, $y).unbind();
-            let $z: Py<PyArray1<$zt>> = PyArray1::from_vec(py, $z).unbind();
-
-            Ok(($x, $y, $z))
-        })
+macro_rules! py_arrays {
+    ($($array:ident),+ $(,)?) => {
+        Python::attach(|py| ($(PyArray1::from_vec(py, $array).unbind()),+))
     };
 }
 
-pub(crate) use _2tup_slice_ro;
-pub(crate) use _3tup_ret;
 pub(crate) use _3tup_slice_mut;
-pub(crate) use _3tup_slice_ro;
+use add_functions;
+pub(crate) use py_arrays;
+pub(crate) use slice_triples;
+pub(crate) use slices;

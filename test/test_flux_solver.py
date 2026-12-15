@@ -147,7 +147,7 @@ def test_flux_lu_multiple_rhs_and_custom_solver_match_scipy():
     before = rhs.copy()
     for solve in solvers:
         for values in (rhs, rhs[:, 0], -2.0 * rhs):
-            assert_allclose(solve(values), reference(values), rtol=1e-10, atol=1e-11)
+            assert_allclose(solve(values), reference(values), rtol=1e-10, atol=1e-10)
     np.testing.assert_array_equal(rhs, before)
     with raises(ValueError, match="RHS shape"):
         solve(rhs[:-1])

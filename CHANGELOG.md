@@ -2,17 +2,13 @@
 
 ## 14.2.0 2026-12-15
 
-* Rust
-    * Clean up and simplify pyo3 bindings
-    * Add a reusable faer sparse LU flux solver, fourth-order field recovery, and distributed-conductor inductance with interpn interpolation.
-    * Accept contiguous slices and caller-provided output buffers. Each solve reuses the LU factors and allocates its own workspace.
+* Rust & Python
+    * Move implementation of reusable axisymmetric flux solver, axisymmetric B-field recovery, and distributed axisymmetric conductor self-inductance from Python to Rust
 * Python
-    * The flux, field-recovery, and distributed-conductor inductance bindings accept real NumPy arrays directly.
-      Complex inputs raise `TypeError` in these functions and in `gradient_order4`.
-    * Keep Python `interpn` as a test dependency; interpolation at runtime uses Rust.
-    * Both Grad–Shafranov operators require regular axes within a relative spacing tolerance of `1e-4`.
-      Short or irregular grids and nonzero boundary current raise `ValueError`.
-    * `gradient_order4` and `calc_flux_density_from_flux` raise `ValueError` for grid size and spacing errors.
+    * Add `par` flag to flux solver for parallelizing factorization, on by default
+* Rust
+    * Validate input grid regularity in delta* operator functions
+    * Clean up and simplify pyo3 bindings to reduce boilerplate
 
 ## 14.1.0 2026-11-19
 

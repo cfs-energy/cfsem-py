@@ -1,5 +1,10 @@
 # Changelog
 
+## 14.2.0 2026-12-15
+
+* Rust
+    * Clean up and simplify pyo3 bindings
+
 ## 14.1.0 2026-11-19
 
 * Rust

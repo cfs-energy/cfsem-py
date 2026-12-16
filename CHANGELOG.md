@@ -7,7 +7,7 @@
 * Python
     * Add `par` flag to flux solver for parallelizing factorization, on by default
 * Rust
-    * Validate input grid regularity in delta* operator functions
+    * Require positive, uniform grid spacing in delta* operator functions
     * Clean up and simplify pyo3 bindings to reduce boilerplate
 
 ## 14.1.0 2026-11-19

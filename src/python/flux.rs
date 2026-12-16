@@ -227,7 +227,7 @@ fn calc_flux_density_from_flux(psi: Reals, rmesh: Reals, zmesh: Reals) -> PyResu
 ///     grid: Increasing (r, z) axes (m), each with at least 4 points.
 ///     mesh: Coordinate meshes (m), each of shape (nr, nz).
 ///     b_part: (Br, Bz) fields (T), each of shape (nr, nz).
-///     psi_part: Total poloidal flux (Wb), shape (nr, nz).
+///     psi_part: Poloidal flux from this conductor alone (Wb), shape (nr, nz).
 ///     mask: Fraction of each cell inside the conductor, shape (nr, nz).
 ///     edge_path: Closed (r, z) path (m) with the endpoint repeated.
 ///

@@ -100,7 +100,7 @@ def test_flux_solver_reuse_and_boundary_condition():
 
 def test_flux_grids_and_meshes():
     r, z = np.linspace(0.6, 1.4, 17), np.linspace(-0.4, 0.4, 19)
-    # Both operators and the solver use a relative spacing tolerance of 1e-4.
+    # Both operators and the solver require positive steps with a relative spacing tolerance of 1e-4.
     near, far = r.copy(), z.copy()
     near[4] += 9e-5 * (r[1] - r[0])
     far[4] += 1.1e-4 * (z[1] - z[0])
@@ -108,6 +108,9 @@ def test_flux_grids_and_meshes():
         build(near, z)
         with raises(ValueError, match="regular"):
             build(r, far)
+        for grids in ((r[::-1], z), (r, z[::-1]), (r, np.zeros_like(z))):
+            with raises(ValueError, match="strictly increasing"):
+                build(*grids)
 
     # The fourth-order stencil needs seven points on each axis.
     for grids in ((r[:6], z), (r, z[:6])):

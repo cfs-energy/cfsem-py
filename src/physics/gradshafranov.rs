@@ -58,6 +58,9 @@ fn gs_step(axis: &[f64], min: usize) -> Result<f64, String> {
             "rgrid and zgrid must each have at least {min} points"
         ));
     }
+    if axis[1] <= axis[0] {
+        return Err("rgrid and zgrid must be strictly increasing".into());
+    }
     Ok(grid_step(axis, 1e-4)?)
 }
 
@@ -80,7 +83,7 @@ fn gs_step(axis: &[f64], min: usize) -> Result<f64, String> {
 ///   \[1\] S. Jardin, *Computational Methods in Plasma Physics*, 1st ed. USA: CRC Press, Inc., 2010.
 ///
 /// # Panics
-/// * An axis has fewer than 3 points or its relative spacing error exceeds `1e-4`.
+/// * An axis has fewer than 3 points, has a nonpositive step, or exceeds the relative spacing tolerance of `1e-4`.
 pub fn gs_operator_order2(rs: &[f64], zs: &[f64]) -> Triplets {
     try_gs_operator_order2(rs, zs).expect("Invalid Grad–Shafranov grid")
 }
@@ -172,7 +175,7 @@ pub fn try_gs_operator_order2(rs: &[f64], zs: &[f64]) -> Result<Triplets, String
 ///   \[1\] S. Jardin, *Computational Methods in Plasma Physics*, 1st ed. USA: CRC Press, Inc., 2010.
 ///
 /// # Panics
-/// * An axis has fewer than 7 points or its relative spacing error exceeds `1e-4`.
+/// * An axis has fewer than 7 points, has a nonpositive step, or exceeds the relative spacing tolerance of `1e-4`.
 pub fn gs_operator_order4(rs: &[f64], zs: &[f64]) -> Triplets {
     try_gs_operator_order4(rs, zs).expect("Invalid Grad–Shafranov grid")
 }

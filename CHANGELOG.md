@@ -2,8 +2,13 @@
 
 ## 14.2.0 2026-12-15
 
+* Rust & Python
+    * Move implementation of reusable axisymmetric flux solver, axisymmetric B-field recovery, and distributed axisymmetric conductor self-inductance from Python to Rust
+* Python
+    * Add `par` flag to flux solver for parallelizing factorization, on by default
 * Rust
-    * Clean up and simplify pyo3 bindings
+    * Require positive, uniform grid spacing in delta* operator functions
+    * Clean up and simplify pyo3 bindings to reduce boilerplate
 
 ## 14.1.0 2026-11-19
 

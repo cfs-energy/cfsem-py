@@ -14,7 +14,6 @@ classifiers = [
 ]
 dependencies = [
     "numpy >= 1.23.5",
-    "interpn[pydantic]>=0.8.2,<0.12",
     "findiff ~= 0.13.1",
     "pydantic ~= 2.0",
     "scipy ~= 1.8",
@@ -26,6 +25,7 @@ dev = [
     # Tests
     "pytest == 9.0.2",
     "pytest-cov == 7.1.0",
+    "interpn>=0.8.2,<0.12",
     "ruff == 0.6.2",
     "ty == 0.0.42",
     # Reference generation and benchmarks

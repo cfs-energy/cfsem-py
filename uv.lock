@@ -48,7 +48,6 @@ name = "cfsem"
 source = { editable = "." }
 dependencies = [
     { name = "findiff" },
-    { name = "interpn", extra = ["pydantic"] },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -62,6 +61,7 @@ dependencies = [
 dev = [
     { name = "dash" },
     { name = "griffe" },
+    { name = "interpn" },
     { name = "matplotlib", version = "3.10.9", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "matplotlib", version = "3.11.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "mkdocs" },
@@ -78,7 +78,6 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "findiff", specifier = "~=0.13.1" },
-    { name = "interpn", extras = ["pydantic"], specifier = ">=0.8.2,<0.12" },
     { name = "numpy", specifier = ">=1.23.5" },
     { name = "pydantic", specifier = "~=2.0" },
     { name = "scipy", specifier = "~=1.8" },
@@ -88,6 +87,7 @@ requires-dist = [
 dev = [
     { name = "dash", specifier = ">=4.0.0,<5" },
     { name = "griffe", specifier = "==2.0.2" },
+    { name = "interpn", specifier = ">=0.8.2,<0.12" },
     { name = "matplotlib", specifier = "~=3.10" },
     { name = "mkdocs", specifier = "==1.6.0" },
     { name = "mkdocs-material", specifier = "==9.5.25" },
@@ -996,11 +996,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/12/6b/da47f11ca0fcaeb2689b300df79068dfe59eb96035c7756572098b0e57bc/interpn-0.11.2-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:e52d28ba877f0d655bb65fcd1842edfc148f8e1ff4e13bab4474b12fdb51589e", size = 1254989, upload-time = "2026-07-03T03:14:50.536Z" },
     { url = "https://files.pythonhosted.org/packages/6f/83/fcf4da0c9967e04d419dd19ceb2a6788eef2e83b3144e7cb58391df276b8/interpn-0.11.2-cp310-abi3-win32.whl", hash = "sha256:a854b51008b30450a37c720beaf13163beeaf06266a9b37994034e1d63a7143a", size = 1124417, upload-time = "2026-07-03T03:14:54.703Z" },
     { url = "https://files.pythonhosted.org/packages/38/67/06a86d38ddff0d2f477f22259ad331f2ac92a9d66056af01e7305bc77dcf/interpn-0.11.2-cp310-abi3-win_amd64.whl", hash = "sha256:81864516d4163876c692f344a6f30474af6f3e1aa3c9d1b9c28dc402b6087b0c", size = 1250488, upload-time = "2026-07-03T03:14:53.431Z" },
-]
-
-[package.optional-dependencies]
-pydantic = [
-    { name = "pydantic" },
 ]
 
 [[package]]

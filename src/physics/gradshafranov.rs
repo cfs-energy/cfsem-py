@@ -14,7 +14,7 @@ const DDX2_CENTRAL: [(isize, f64); 5] = [
 ];
 
 /// 4th-order central difference for first derivative
-const DDX_CENTRAL: [(isize, f64); 4] = [
+pub(crate) const DDX_CENTRAL: [(isize, f64); 4] = [
     (-2_isize, 1f64 / 12f64),
     (-1_isize, -2f64 / 3f64),
     // (0_isize, 0.0f64),
@@ -33,13 +33,36 @@ const DDX2_FWD: [(isize, f64); 6] = [
 ];
 
 /// 4th-order forward difference for first derivative
-const DDX_FWD: [(isize, f64); 5] = [
+pub(crate) const DDX_FWD: [(isize, f64); 5] = [
     (0_isize, -25f64 / 12f64),
     (1_isize, 4f64),
     (2_isize, -3f64),
     (3_isize, 4f64 / 3f64),
     (4_isize, -1f64 / 4f64),
 ];
+
+type Triplets = (Vec<f64>, Vec<usize>, Vec<usize>);
+
+pub(super) fn grid_step(axis: &[f64], rtol: f64) -> Result<f64, &'static str> {
+    let step = axis[1] - axis[0];
+    let regular = |w: &[f64]| ((w[1] - w[0]) / step - 1.0).abs() <= rtol;
+    if !axis.windows(2).all(regular) {
+        return Err("This method is only implemented for a regular grid");
+    }
+    Ok(step)
+}
+
+fn gs_step(axis: &[f64], min: usize) -> Result<f64, String> {
+    if axis.len() < min {
+        return Err(format!(
+            "rgrid and zgrid must each have at least {min} points"
+        ));
+    }
+    if axis[1] <= axis[0] {
+        return Err("rgrid and zgrid must be strictly increasing".into());
+    }
+    Ok(grid_step(axis, 1e-4)?)
+}
 
 /// Grad-Shafranov $\Delta^{\*}$ elliptic operator assembled to second order accuracy per Jardin eq. 4.54.
 ///
@@ -58,12 +81,18 @@ const DDX_FWD: [(isize, f64); 5] = [
 /// # References
 ///
 ///   \[1\] S. Jardin, *Computational Methods in Plasma Physics*, 1st ed. USA: CRC Press, Inc., 2010.
-pub fn gs_operator_order2(rs: &[f64], zs: &[f64]) -> (Vec<f64>, Vec<usize>, Vec<usize>) {
-    let nr: usize = rs.len();
-    let nz: usize = zs.len();
+///
+/// # Panics
+/// * An axis has fewer than 3 points, has a nonpositive step, or exceeds the relative spacing tolerance of `1e-4`.
+pub fn gs_operator_order2(rs: &[f64], zs: &[f64]) -> Triplets {
+    try_gs_operator_order2(rs, zs).expect("Invalid Grad–Shafranov grid")
+}
 
-    let dr: f64 = rs[1] - rs[0];
-    let dz: f64 = zs[1] - zs[0];
+/// Return the [`gs_operator_order2`] triplets or a grid error.
+pub fn try_gs_operator_order2(rs: &[f64], zs: &[f64]) -> Result<Triplets, String> {
+    let (nr, nz) = (rs.len(), zs.len());
+    let dr = gs_step(rs, 3)?;
+    let dz = gs_step(zs, 3)?;
 
     let invdr2: f64 = 1.0 / (dr * dr);
     let invdz2: f64 = 1.0 / (dz * dz);
@@ -107,7 +136,7 @@ pub fn gs_operator_order2(rs: &[f64], zs: &[f64]) -> (Vec<f64>, Vec<usize>, Vec<
         }
     }
 
-    (vals, rows, cols)
+    Ok((vals, rows, cols))
 }
 
 /// Grad-Shafranov $\Delta^{\*}$ elliptic operator assembled to 4th order accuracy.
@@ -144,12 +173,18 @@ pub fn gs_operator_order2(rs: &[f64], zs: &[f64]) -> (Vec<f64>, Vec<usize>, Vec<
 /// # References
 ///
 ///   \[1\] S. Jardin, *Computational Methods in Plasma Physics*, 1st ed. USA: CRC Press, Inc., 2010.
-pub fn gs_operator_order4(rs: &[f64], zs: &[f64]) -> (Vec<f64>, Vec<usize>, Vec<usize>) {
-    let nr = rs.len();
-    let nz = zs.len();
+///
+/// # Panics
+/// * An axis has fewer than 7 points, has a nonpositive step, or exceeds the relative spacing tolerance of `1e-4`.
+pub fn gs_operator_order4(rs: &[f64], zs: &[f64]) -> Triplets {
+    try_gs_operator_order4(rs, zs).expect("Invalid Grad–Shafranov grid")
+}
 
-    let dr = rs[1] - rs[0];
-    let dz = zs[1] - zs[0];
+/// Return the [`gs_operator_order4`] triplets or a grid error.
+pub fn try_gs_operator_order4(rs: &[f64], zs: &[f64]) -> Result<Triplets, String> {
+    let (nr, nz) = (rs.len(), zs.len());
+    let dr = gs_step(rs, 7)?;
+    let dz = gs_step(zs, 7)?;
 
     let dr2 = dr * dr;
     let dz2 = dz * dz;
@@ -239,5 +274,5 @@ pub fn gs_operator_order4(rs: &[f64], zs: &[f64]) -> (Vec<f64>, Vec<usize>, Vec<
     let rows: Vec<usize> = map.keys().map(|x| x.0).collect();
     let cols: Vec<usize> = map.keys().map(|x| x.1).collect();
 
-    (vals, rows, cols)
+    Ok((vals, rows, cols))
 }

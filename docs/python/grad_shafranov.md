@@ -21,5 +21,15 @@ Key preconditions:
 ::: cfsem.calc_flux_density_from_flux
 
 ::: cfsem.flux_solver
+    options:
+      members: [flux_solver]
 
 ::: cfsem.solve_flux_axisymmetric
+
+## Flux from precomputed tables
+
+Each source cell contributes its current (A) times its flux response (Wb/A).
+Use `current = current_density * cell_area` and sum over the source axes.
+
+- For two source axes, use `psi = np.einsum("ij,ijkl->kl", current, tables)`.
+- For one flat source axis, use `psi = np.einsum("i,ijk->jk", current.ravel(), tables)`.

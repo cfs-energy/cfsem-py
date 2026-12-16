@@ -1,0 +1,267 @@
+//! NumPy bindings for axisymmetric flux, field recovery, and inductance.
+
+use super::*;
+use crate::physics::flux_solver::{self as flux, FluxSolver};
+use faer::Par;
+use numpy::{PyArray2, PyArrayDescrMethods, PyUntypedArrayMethods};
+use pyo3::Borrowed;
+use pyo3::exceptions::{PyTypeError, PyValueError};
+
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<FluxSolver>()?;
+    add_functions!(
+        m,
+        flux_solver,
+        solve_flux_axisymmetric,
+        gradient_order4,
+        calc_flux_density_from_flux,
+        self_inductance_distributed_axisymmetric_conductor,
+    );
+    Ok(())
+}
+
+// Check the dtype before conversions that can silently discard the imaginary part.
+fn as_array<'py>(obj: &Bound<'py, PyAny>, real_only: bool) -> PyResult<Bound<'py, PyUntypedArray>> {
+    let a = obj.cast_exact::<PyUntypedArray>().cloned().or_else(|_| {
+        let a = obj.py().import("numpy")?.call_method1("asarray", (obj,))?;
+        a.cast_into().map_err(PyErr::from)
+    })?;
+    if real_only && !matches!(a.dtype().kind(), b'b' | b'i' | b'u' | b'f') {
+        return Err(PyTypeError::new_err("Expected real numeric values"));
+    }
+    Ok(a)
+}
+
+/// Borrow aligned C-order float64 inputs. NumPy converts other real inputs at the binding.
+struct Reals<'py>(PyReadonlyArrayDyn<'py, f64>);
+
+impl<'py> FromPyObject<'_, 'py> for Reals<'py> {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
+        let array = obj.cast::<PyArrayDyn<f64>>().ok();
+        if let Some(a) = array.filter(|a| a.is_c_contiguous() && a.is_aligned()) {
+            return Ok(Self(a.try_readonly()?));
+        }
+        let np = obj.py().import("numpy")?;
+        let a = np.call_method1("require", (as_array(&obj, true)?, "float64", "CA"))?;
+        Ok(Self(a.extract()?))
+    }
+}
+
+fn invalid<T>(message: impl Into<String>) -> PyResult<T> {
+    Err(PyValueError::new_err(message.into()))
+}
+
+impl FluxSolver {
+    fn solve(&self, py: Python<'_>, out: &mut [f64], nrhs: usize) -> PyResult<()> {
+        py.detach(|| self.solve_in_place(out, nrhs))
+            .map_err(PyValueError::new_err)
+    }
+}
+
+#[pymethods]
+impl FluxSolver {
+    /// Solve a real RHS of shape (nr*nz,) or (nr*nz, k). Return flux (Wb) with the same shape.
+    fn __call__<'py>(&self, rhs: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+        let rhs = as_array(rhs, false)?;
+        let nrhs = match rhs.shape() {
+            [n] if *n == self.size() => 1,
+            [n, k] if *n == self.size() => *k,
+            _ => return invalid("RHS shape must match the matrix"),
+        };
+        // NumPy's safe cast rejects complex values and copies once into faer's column-major output.
+        let copy = rhs.call_method1("astype", ("float64", "F", "safe", false, true))?;
+        let out = copy.cast_into::<PyArrayDyn<f64>>()?;
+        self.solve(rhs.py(), out.try_readwrite()?.as_slice_mut()?, nrhs)?;
+        Ok(out)
+    }
+}
+
+fn axes<'a>([r, z]: &'a [Reals; 2]) -> PyResult<(&'a [f64], &'a [f64])> {
+    let vector = |a: &Reals| matches!(a.0.shape(), [_] | [1, _] | [_, 1]);
+    if !vector(r) || !vector(z) {
+        return invalid("Expected a coordinate vector");
+    }
+    Ok(slices!(r.0, z.0))
+}
+
+/// Factor the fourth-order Grad–Shafranov operator for repeated solves.
+///
+/// Args:
+///     grids: Regular, increasing (r, z) axes (m), each with at least 7 points and r > 0.
+///     par: Factor with up to four workers if True, one if False. Solves use faer's default parallelism.
+///
+/// Returns:
+///     A callable that solves Delta* psi = rhs for shape (nr*nz,) or (nr*nz, k).
+///     Set the interior RHS to -2 pi mu0 r Jtor and the boundary to the prescribed flux.
+#[pyfunction(signature = (grids, *, par=true))]
+fn flux_solver(py: Python<'_>, grids: [Reals; 2], par: bool) -> PyResult<FluxSolver> {
+    let grids = axes(&grids)?;
+    let par = if par { Par::rayon(0) } else { Par::Seq };
+    py.detach(|| FluxSolver::new_with_parallelism(grids, par))
+        .map_err(PyValueError::new_err)
+}
+
+/// Solve the Grad–Shafranov equation with circular-filament flux on the boundary.
+///
+/// Args:
+///     grids: Regular, increasing (r, z) axes (m), each with at least 7 points and r > 0.
+///     meshes: Coordinate meshes (m) from np.meshgrid(*grids, indexing="ij").
+///     current_density: Toroidal current density (A/m²), shape (nr, nz), zero on the boundary.
+///     solver: Optional callable that receives one flattened RHS and returns the flux.
+///     par: Use up to four workers for factorization when no solver is supplied.
+///
+/// Returns:
+///     Total poloidal flux (Wb), shape (nr, nz).
+#[pyfunction(signature = (grids, meshes, current_density, solver=None, *, par=true))]
+fn solve_flux_axisymmetric<'py>(
+    py: Python<'py>,
+    grids: [Reals; 2],
+    meshes: [Reals; 2],
+    current_density: Reals,
+    solver: Option<&Bound<'py, PyAny>>,
+    par: bool,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let (r, z) = axes(&grids)?;
+    let (nr, nz) = (r.len(), z.len());
+    let [rm, zm] = meshes;
+    if [rm.0.shape(), zm.0.shape(), current_density.0.shape()] != [[nr, nz]; 3] {
+        let msg = format!("Meshes and current_density must all have shape ({nr}, {nz})");
+        return invalid(msg);
+    }
+    let (rm, zm, density) = slices!(rm.0, zm.0, current_density.0);
+    let close = |(&a, &b): (&f64, &f64)| (a - b).abs() <= 1e-6 * (1.0 + b.abs());
+    let axes_match = || rm.iter().step_by(nz).zip(r).all(close) && zm.iter().zip(z).all(close);
+    if density.is_empty() || !axes_match() {
+        return invalid("Meshes must be consistent with grids and use indexing='ij'");
+    }
+    let mut rhs = vec![0.0; density.len()];
+    py.detach(|| {
+        let count = density.iter().filter(|&&j| j != 0.0).count();
+        let mut sources = vec![(0.0, 0.0, 0.0); count];
+        flux::flux_rhs_par((r, z), density, &mut sources, &mut rhs)
+    })
+    .map_err(PyValueError::new_err)?;
+
+    match solver {
+        None => flux_solver(py, grids, par)?.solve(py, &mut rhs, 1)?,
+        Some(f) if let Ok(lu) = f.cast::<FluxSolver>() => lu.get().solve(py, &mut rhs, 1)?,
+        Some(f) => {
+            let result = f.call1((PyArray1::from_vec(py, rhs),))?;
+            return result.extract::<Reals>()?.0.reshape([nr, nz]);
+        }
+    }
+    PyArray1::from_vec(py, rhs).reshape([nr, nz])
+}
+
+type MatrixPair = (Py<PyArray2<f64>>, Py<PyArray2<f64>>);
+
+type Derivative =
+    fn(&[f64], (&[f64], &[f64]), (&mut [f64], &mut [f64])) -> Result<(), &'static str>;
+
+fn mesh_derivatives(values: Reals, [x, y]: [Reals; 2], kernel: Derivative) -> PyResult<MatrixPair> {
+    let py = values.0.py();
+    let shape = values.0.shape();
+    if shape.len() != 2 || x.0.shape() != shape || y.0.shape() != shape {
+        return invalid("values and coordinate meshes must have the same 2D shape");
+    }
+    let (nx, ny) = (shape[0], shape[1]);
+    if nx == 0 || ny == 0 {
+        return invalid("Each grid dimension must have at least 6 points");
+    }
+    let (values, xmesh, ymesh) = slices!(values.0, x.0, y.0);
+    let (mut dx, mut dy) = (vec![0.0; values.len()], vec![0.0; values.len()]);
+    py.detach(|| {
+        let xs: Vec<_> = xmesh.iter().step_by(ny).copied().collect();
+        kernel(values, (&xs, &ymesh[..ny]), (&mut dx, &mut dy))
+    })
+    .map_err(PyValueError::new_err)?;
+    let matrix = |v| PyArray1::from_vec(py, v).reshape([nx, ny]);
+    Ok((matrix(dx)?.unbind(), matrix(dy)?.unbind()))
+}
+
+/// Differentiate a real 2D field with fourth-order finite differences.
+///
+/// Args:
+///     z: Field values, shape (nx, ny).
+///     xmesh: Regular x coordinates (m), shape (nx, ny).
+///     ymesh: Regular y coordinates (m), shape (nx, ny).
+///
+/// Returns:
+///     (dz/dx, dz/dy) in field units per meter. Each axis requires at least 6 points.
+#[pyfunction]
+fn gradient_order4(z: Reals, xmesh: Reals, ymesh: Reals) -> PyResult<MatrixPair> {
+    mesh_derivatives(z, [xmesh, ymesh], flux::gradient_order4)
+}
+
+/// Recover Br = -dpsi/dz / (2 pi r) and Bz = dpsi/dr / (2 pi r) to fourth order.
+///
+/// This form of Wesson's Eq. 3.2.2 in *Tokamaks* uses total poloidal flux.
+///
+/// Args:
+///     psi: Real total poloidal flux (Wb), shape (nr, nz).
+///     rmesh: Regular positive radii (m), shape (nr, nz).
+///     zmesh: Regular vertical coordinates (m), shape (nr, nz).
+///
+/// Returns:
+///     (Br, Bz) in T. Each axis requires at least 6 points.
+#[pyfunction]
+fn calc_flux_density_from_flux(psi: Reals, rmesh: Reals, zmesh: Reals) -> PyResult<MatrixPair> {
+    mesh_derivatives(psi, [rmesh, zmesh], flux::calc_flux_density_from_flux)
+}
+
+/// Compute Li = integral(Bp² dV) / (mu0 I²) and Le = mean_edge(psi) / I.
+///
+/// Use only the field and flux from this contiguous, single-turn axisymmetric conductor.
+/// The edge mean weights the flux at the start of each segment by the segment length.
+/// The model assumes an equipotential edge, no nearby high-permeability material, and at
+/// least one grid cell of padding around the conductor.
+///
+/// See [Ejima et al.](https://doi.org/10.1088/0029-5515/22/10/006),
+/// [Romero](https://doi.org/10.1088/0029-5515/50/11/115002), and
+/// [Wai and Kolemen](https://doi.org/10.48550/arXiv.2306.13163).
+///
+/// Args:
+///     current: Total signed toroidal current (A).
+///     grid: Increasing (r, z) axes (m), each with at least 4 points.
+///     mesh: Coordinate meshes (m), each of shape (nr, nz).
+///     b_part: (Br, Bz) fields (T), each of shape (nr, nz).
+///     psi_part: Poloidal flux from this conductor alone (Wb), shape (nr, nz).
+///     mask: Fraction of each cell inside the conductor, shape (nr, nz).
+///     edge_path: Closed (r, z) path (m) with the endpoint repeated.
+///
+/// Returns:
+///     (total, internal, external) self-inductance in H.
+#[pyfunction]
+fn self_inductance_distributed_axisymmetric_conductor(
+    current: &Bound<'_, PyAny>,
+    grid: [Reals; 2],
+    mesh: [Reals; 2],
+    b_part: [Reals; 2],
+    psi_part: Reals,
+    mask: Reals,
+    edge_path: [Reals; 2],
+) -> PyResult<(f64, f64, f64)> {
+    let py = current.py();
+    if current.hasattr("dtype")? {
+        as_array(current, true)?;
+    }
+    let current = current.extract()?;
+    let grid = axes(&grid)?;
+    let shape = [grid.0.len(), grid.1.len()];
+    let mut inputs = mesh.iter().chain(&b_part).chain([&psi_part, &mask]);
+    if inputs.any(|a| a.0.shape() != shape) {
+        return invalid("Mesh, fields, flux, and mask must have shape (nr, nz)");
+    }
+    let mesh = slices!(mesh[0].0, mesh[1].0);
+    let b_part = slices!(b_part[0].0, b_part[1].0);
+    let (psi_part, mask) = slices!(psi_part.0, mask.0);
+    let edge_path = axes(&edge_path)?;
+    py.detach(|| {
+        flux::self_inductance_distributed_axisymmetric_conductor(
+            current, grid, mesh, b_part, psi_part, mask, edge_path,
+        )
+    })
+    .map_err(PyValueError::new_err)
+}

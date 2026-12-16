@@ -1,6 +1,7 @@
 //! Electromagnetics calculations.
 pub mod boundary_element;
 pub mod circular_filament;
+pub mod flux_solver;
 pub mod gradshafranov;
 pub mod hierarchical;
 pub mod linear_filament;
